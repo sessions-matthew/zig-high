@@ -1,0 +1,9 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+.DS_Store
+*.o
+*.a
+compiler/zig-fork/
+compiler/build/
+compiler/out/
