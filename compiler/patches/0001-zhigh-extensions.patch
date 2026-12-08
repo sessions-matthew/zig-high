@@ -1,0 +1,4365 @@
+diff --git a/build.zig b/build.zig
+index aad5a316a9..d42a023662 100644
+--- a/build.zig
++++ b/build.zig
+@@ -1003,7 +1003,11 @@ fn addCmakeCfgOptionsToExe(
+                 mod.linkSystemLibrary("unwind", .{});
+             },
+             .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
+-                mod.link_libcpp = true;
++                if (static) {
++                    mod.link_libcpp = true;
++                } else {
++                    mod.linkSystemLibrary("c++", .{ .use_pkg_config = .no });
++                }
+             },
+             .windows => {
+                 if (target.abi != .msvc) mod.link_libcpp = true;
+diff --git a/lib/std/lang.zig b/lib/std/lang.zig
+index b8dba4354d..c2596382b1 100644
+--- a/lib/std/lang.zig
++++ b/lib/std/lang.zig
+@@ -1371,3 +1371,202 @@ pub noinline fn returnError() void {
+         st.instruction_addresses[st.index] = @returnAddress();
+     st.index += 1;
+ }
++
++/// Converts a zero-capture callable struct (`C` declaring `pub fn call` or `pub fn _`)
++/// into a raw Zig function pointer `DestPtr`, supporting typed/untyped params and custom `callconv`.
++pub fn statelessCallableToFnPtr(comptime DestPtr: type, comptime C: type) DestPtr {
++    const fn_ty = @typeInfo(DestPtr).pointer.child;
++    const finfo = @typeInfo(fn_ty).@"fn";
++    const Ret = finfo.return_type.?;
++    const cc = finfo.attrs.@"callconv";
++    const zero: C = .{};
++    const has_call = @hasDecl(C, "call");
++    const target_fn = if (has_call) C.call else if (@hasDecl(C, "_")) C._ else @compileError("Expected callable struct");
++    const P = finfo.param_types;
++    const target_finfo = @typeInfo(@TypeOf(target_fn)).@"fn";
++    const pass_self = has_call or target_finfo.param_types.len == P.len + 1;
++    const expected_params = P.len + @intFromBool(pass_self);
++    if (target_finfo.param_types.len != expected_params) {
++        @compileError("Lambda parameter count does not match target function pointer signature");
++    }
++    const self_is_ptr = if (pass_self) blk: {
++        const p0 = target_finfo.param_types[0];
++        break :blk p0 != null and @typeInfo(p0.?) == .pointer;
++    } else false;
++    const self_arg = if (self_is_ptr) &zero else zero;
++
++    return switch (P.len) {
++        0 => &struct {
++            fn thunk() callconv(cc) Ret {
++                if (pass_self) return @call(.auto, target_fn, .{self_arg});
++                return @call(.auto, target_fn, .{});
++            }
++        }.thunk,
++        1 => &struct {
++            fn thunk(a0: P[0].?) callconv(cc) Ret {
++                if (pass_self) return @call(.auto, target_fn, .{ self_arg, a0 });
++                return @call(.auto, target_fn, .{a0});
++            }
++        }.thunk,
++        2 => &struct {
++            fn thunk(a0: P[0].?, a1: P[1].?) callconv(cc) Ret {
++                if (pass_self) return @call(.auto, target_fn, .{ self_arg, a0, a1 });
++                return @call(.auto, target_fn, .{ a0, a1 });
++            }
++        }.thunk,
++        3 => &struct {
++            fn thunk(a0: P[0].?, a1: P[1].?, a2: P[2].?) callconv(cc) Ret {
++                if (pass_self) return @call(.auto, target_fn, .{ self_arg, a0, a1, a2 });
++                return @call(.auto, target_fn, .{ a0, a1, a2 });
++            }
++        }.thunk,
++        4 => &struct {
++            fn thunk(a0: P[0].?, a1: P[1].?, a2: P[2].?, a3: P[3].?) callconv(cc) Ret {
++                if (pass_self) return @call(.auto, target_fn, .{ self_arg, a0, a1, a2, a3 });
++                return @call(.auto, target_fn, .{ a0, a1, a2, a3 });
++            }
++        }.thunk,
++        5 => &struct {
++            fn thunk(a0: P[0].?, a1: P[1].?, a2: P[2].?, a3: P[3].?, a4: P[4].?) callconv(cc) Ret {
++                if (pass_self) return @call(.auto, target_fn, .{ self_arg, a0, a1, a2, a3, a4 });
++                return @call(.auto, target_fn, .{ a0, a1, a2, a3, a4 });
++            }
++        }.thunk,
++        6 => &struct {
++            fn thunk(a0: P[0].?, a1: P[1].?, a2: P[2].?, a3: P[3].?, a4: P[4].?, a5: P[5].?) callconv(cc) Ret {
++                if (pass_self) return @call(.auto, target_fn, .{ self_arg, a0, a1, a2, a3, a4, a5 });
++                return @call(.auto, target_fn, .{ a0, a1, a2, a3, a4, a5 });
++            }
++        }.thunk,
++        else => @compileError("statelessCallableToFnPtr supports up to 6 parameters"),
++    };
++}
++
++fn valueEqlHasBinaryMethod(comptime T: type) bool {
++    return switch (@typeInfo(T)) {
++        .@"struct", .@"union", .@"enum" => @hasDecl(T, "eql") and
++            @typeInfo(@TypeOf(T.eql)) == .@"fn" and
++            @typeInfo(@TypeOf(T.eql)).@"fn".param_types.len == 2,
++        else => false,
++    };
++}
++
++fn valueEqlCanDispatch(comptime L: type, comptime R: type) bool {
++    if (!valueEqlHasBinaryMethod(L)) return false;
++    if (@hasDecl(L, "__zhigh_can_eql")) return L.__zhigh_can_eql(R);
++    const p1 = @typeInfo(@TypeOf(L.eql)).@"fn".param_types[1];
++    return p1 != null and p1.? == R;
++}
++
++fn valueEqlSliceElemType(comptime T: type) ?type {
++    return switch (@typeInfo(T)) {
++        .pointer => |p| switch (p.size) {
++            .slice => p.child,
++            .one => switch (@typeInfo(p.child)) {
++                .array => |arr| arr.child,
++                else => null,
++            },
++            else => null,
++        },
++        else => null,
++    };
++}
++
++fn valueEqlCanMemEql(comptime T: type) bool {
++    return switch (@typeInfo(T)) {
++        .int, .bool, .@"enum", .error_set => std.meta.hasUniqueRepresentation(T),
++        else => false,
++    };
++}
++
++fn valueEqlIsNumeric(comptime T: type) bool {
++    return switch (@typeInfo(T)) {
++        .int, .comptime_int, .float, .comptime_float => true,
++        else => false,
++    };
++}
++
++/// Compiler extension (`0.17.0+zhigh`) value-semantic equality helper for `==` and `!=`.
++/// Supports optionals, binary `.eql` types (`String`, `List`, `Map`, `Set`, `JsonValue`, ...),
++/// cross-type `String == "lit"` / `slice`, slices, arrays, tagged unions, and plain value structs.
++pub fn valueEql(lhs: anytype, rhs: anytype) bool {
++    const L = @TypeOf(lhs);
++    const R = @TypeOf(rhs);
++
++    if (comptime L == @TypeOf(null) and R == @TypeOf(null)) return true;
++    if (comptime L == @TypeOf(null)) return rhs == null;
++    if (comptime R == @TypeOf(null)) return lhs == null;
++
++    if (comptime @typeInfo(L) == .optional and @typeInfo(R) == .optional) {
++        const lv = lhs orelse return rhs == null;
++        const rv = rhs orelse return false;
++        return valueEql(lv, rv);
++    }
++    if (comptime @typeInfo(L) == .optional) {
++        const lv = lhs orelse return false;
++        return valueEql(lv, rhs);
++    }
++    if (comptime @typeInfo(R) == .optional) {
++        const rv = rhs orelse return false;
++        return valueEql(lhs, rv);
++    }
++
++    if (comptime L == R and valueEqlHasBinaryMethod(L)) {
++        return lhs.eql(rhs);
++    }
++    if (comptime valueEqlCanDispatch(L, R)) {
++        return lhs.eql(rhs);
++    }
++    if (comptime valueEqlCanDispatch(R, L)) {
++        return rhs.eql(lhs);
++    }
++
++    if (comptime valueEqlSliceElemType(L)) |LElem| {
++        if (comptime valueEqlSliceElemType(R)) |RElem| {
++            const Elem = if (LElem == RElem) LElem else LElem;
++            const ls: []const Elem = lhs;
++            const rs: []const Elem = rhs;
++            if (ls.len != rs.len) return false;
++            if (comptime valueEqlCanMemEql(Elem)) {
++                return std.mem.eql(Elem, ls, rs);
++            }
++            for (ls, rs) |le, re| {
++                if (!valueEql(le, re)) return false;
++            }
++            return true;
++        }
++    }
++
++    if (comptime @typeInfo(L) == .array and @typeInfo(R) == .array) {
++        const la = @typeInfo(L).array;
++        const rb = @typeInfo(R).array;
++        if (la.len != rb.len) return false;
++        for (lhs, rhs) |le, re| {
++            if (!valueEql(le, re)) return false;
++        }
++        return true;
++    }
++
++    if (comptime L == R and @typeInfo(L) == .@"struct") {
++        const st = @typeInfo(L).@"struct";
++        if (comptime st.layout == .@"packed") return lhs == rhs;
++        inline for (st.field_names) |name| {
++            if (!valueEql(@field(lhs, name), @field(rhs, name))) return false;
++        }
++        return true;
++    }
++
++    if (comptime L == R and @typeInfo(L) == .@"union" and @typeInfo(L).@"union".tag_type != null) {
++        const Tag = @typeInfo(L).@"union".tag_type.?;
++        if (@as(Tag, lhs) != @as(Tag, rhs)) return false;
++        switch (lhs) {
++            inline else => |lv, tag| return valueEql(lv, @field(rhs, @tagName(tag))),
++        }
++    }
++
++    if (comptime valueEqlIsNumeric(L) and valueEqlIsNumeric(R)) {
++        return lhs == rhs;
++    }
++
++    return std.meta.eql(lhs, rhs);
++}
+diff --git a/lib/std/zig.zig b/lib/std/zig.zig
+index b1537b6c16..a19fea6f80 100644
+--- a/lib/std/zig.zig
++++ b/lib/std/zig.zig
+@@ -57,6 +57,9 @@ pub const c_translation = struct {
+ pub const default_local_zig_cache_basename = ".zig-cache";
+ pub const build_zig_basename = "build.zig";
+ 
++/// Feature detection flag for `zig-high` ergonomic syntax extensions.
++pub const has_zhigh_extensions = true;
++
+ pub const SrcHasher = std.crypto.hash.Blake3;
+ pub const SrcHash = [16]u8;
+ 
+diff --git a/lib/std/zig/Ast.zig b/lib/std/zig/Ast.zig
+index a0a2dda60d..07c48bc0b3 100644
+--- a/lib/std/zig/Ast.zig
++++ b/lib/std/zig/Ast.zig
+@@ -706,6 +706,7 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
+         => n = tree.nodeData(n).node_and_opt_node[0],
+ 
+         .field_access,
++        .optional_field_access,
+         .unwrap_optional,
+         => n = tree.nodeData(n).node_and_token[0],
+ 
+@@ -723,13 +724,16 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
+ 
+         .assign_destructure => n = tree.assignDestructure(n).ast.variables[0],
+ 
++        .fn_arrow => return tree.nodeMainToken(n) - end_offset,
++
+         .fn_decl,
+         .fn_proto_simple,
+         .fn_proto_multi,
+         .fn_proto_one,
+         .fn_proto,
+         => {
+-            var i = tree.nodeMainToken(n); // fn token
++            var i = tree.nodeMainToken(n); // fn token or short lambda start
++            if (tree.tokenTag(i) != .keyword_fn) return i - end_offset;
+             while (i > 0) {
+                 i -= 1;
+                 switch (tree.tokenTag(i)) {
+@@ -931,6 +935,7 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
+         .while_simple,
+         .for_simple,
+         .fn_decl,
++        .fn_arrow,
+         .array_type,
+         .switch_range,
+         => n = tree.nodeData(n).node_and_node[1],
+@@ -952,11 +957,36 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
+         .switch_case_inline,
+         => n = tree.nodeData(n).extra_and_node[1],
+ 
+-        .fn_proto_simple => n = tree.nodeData(n).opt_node_and_opt_node[1].unwrap().?,
++        .fn_proto_simple,
+         .fn_proto_multi,
+         .fn_proto_one,
+         .fn_proto,
+-        => n = tree.nodeData(n).extra_and_opt_node[1].unwrap().?,
++        => |tag| {
++            const opt_rt = if (tag == .fn_proto_simple)
++                tree.nodeData(n).opt_node_and_opt_node[1]
++            else
++                tree.nodeData(n).extra_and_opt_node[1];
++            if (opt_rt.unwrap()) |rt| {
++                n = rt;
++            } else {
++                const main_tok = tree.nodeMainToken(n);
++                if (tree.tokenTag(main_tok) == .identifier) {
++                    return main_tok + end_offset;
++                }
++                var tok = main_tok;
++                while (tree.tokenTag(tok) != .l_paren) : (tok += 1) {}
++                var depth: u32 = 1;
++                tok += 1;
++                while (depth > 0) : (tok += 1) {
++                    switch (tree.tokenTag(tok)) {
++                        .l_paren => depth += 1,
++                        .r_paren => depth -= 1,
++                        else => {},
++                    }
++                }
++                return tok - 1 + end_offset;
++            }
++        },
+ 
+         .for_range => {
+             n = tree.nodeData(n).node_and_opt_node[1].unwrap() orelse {
+@@ -965,6 +995,7 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
+         },
+ 
+         .field_access,
++        .optional_field_access,
+         .unwrap_optional,
+         .asm_simple,
+         => return tree.nodeData(n).node_and_token[1] + end_offset,
+@@ -2066,6 +2097,10 @@ fn fullFnProtoComponents(tree: Ast, info: full.FnProto.Components) full.FnProto
+         .name_token = null,
+         .lparen = undefined,
+     };
++    if (tree.tokenTag(info.fn_token) != .keyword_fn) {
++        result.lparen = info.fn_token;
++        return result;
++    }
+     var i = info.fn_token;
+     while (i > 0) {
+         i -= 1;
+@@ -2333,7 +2368,7 @@ pub fn fullFnProto(tree: Ast, buffer: *[1]Ast.Node.Index, node: Node.Index) ?ful
+         .fn_proto_multi => tree.fnProtoMulti(node),
+         .fn_proto_one => tree.fnProtoOne(buffer, node),
+         .fn_proto_simple => tree.fnProtoSimple(buffer, node),
+-        .fn_decl => tree.fullFnProto(buffer, tree.nodeData(node).node_and_node[0]),
++        .fn_decl, .fn_arrow => tree.fullFnProto(buffer, tree.nodeData(node).node_and_node[0]),
+         else => null,
+     };
+ }
+@@ -2607,6 +2642,18 @@ pub const full = struct {
+ 
+             pub fn next(it: *Iterator) ?Param {
+                 const tree = it.tree;
++                if (tree.tokenTag(it.fn_proto.lparen) == .identifier) {
++                    if (!it.tok_flag) return null;
++                    it.tok_flag = false;
++                    const tok = it.fn_proto.lparen;
++                    return Param{
++                        .first_doc_comment = null,
++                        .comptime_noalias = null,
++                        .name_token = tok,
++                        .anytype_ellipsis3 = tok,
++                        .type_expr = null,
++                    };
++                }
+                 while (true) {
+                     var first_doc_comment: ?TokenIndex = null;
+                     var comptime_noalias: ?TokenIndex = null;
+@@ -2684,6 +2731,22 @@ pub const full = struct {
+                             .type_expr = null,
+                         };
+                     }
++                    if (name_token == null and
++                        tree.tokenTag(it.tok_i) == .identifier and
++                        (tree.tokenTag(it.tok_i + 1) == .comma or tree.tokenTag(it.tok_i + 1) == .r_paren) and
++                        (it.param_i >= it.fn_proto.ast.params.len or
++                            tree.firstToken(it.fn_proto.ast.params[it.param_i]) > it.tok_i))
++                    {
++                        const tok = it.tok_i;
++                        it.tok_i += 1;
++                        return Param{
++                            .first_doc_comment = first_doc_comment,
++                            .comptime_noalias = comptime_noalias,
++                            .name_token = tok,
++                            .anytype_ellipsis3 = tok,
++                            .type_expr = null,
++                        };
++                    }
+                     it.tok_flag = false;
+                 }
+             }
+@@ -3086,6 +3149,14 @@ pub const Node = struct {
+         ///
+         /// The `main_token` field is the `.` token.
+         unwrap_optional,
++        /// `lhs?.a`.
++        ///
++        /// The `data` field is a `.node_and_token`:
++        ///   1. a `Node.Index` to the left side of the optional field access.
++        ///   2. a `TokenIndex` to the field name identifier.
++        ///
++        /// The `main_token` field is the `?` token.
++        optional_field_access,
+         /// `lhs == rhs`. The `main_token` field is the `==` token.
+         equal_equal,
+         /// `lhs != rhs`. The `main_token` field is the `!=` token.
+@@ -3577,6 +3648,14 @@ pub const Node = struct {
+         ///
+         /// The `main_token` field is the `fn` token.
+         fn_decl,
++        /// Anonymous arrow/block lambda expression `fn (params) => body` or `fn (params) Ret { body }`.
++        ///
++        /// The `data` field is a `.node_and_node`:
++        ///   1. a `Node.Index` to `fn_proto_*`.
++        ///   2. a `Node.Index` to body expression or block.
++        ///
++        /// The `main_token` field is the `fn` token.
++        fn_arrow,
+         /// `anyframe->return_type`.
+         ///
+         /// The `data` field is a `.token_and_node`:
+diff --git a/lib/std/zig/Ast/Render.zig b/lib/std/zig/Ast/Render.zig
+index 8de1e4074f..a025322bb5 100644
+--- a/lib/std/zig/Ast/Render.zig
++++ b/lib/std/zig/Ast/Render.zig
+@@ -455,6 +455,16 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
+             ais.popIndent();
+         },
+ 
++        .optional_field_access => {
++            const lhs, const name_token = tree.nodeData(node).node_and_token;
++            const dot_token = name_token - 1;
++            const q_token = name_token - 2;
++            try renderExpression(r, lhs, .none);
++            try renderToken(r, q_token, .none);
++            try renderToken(r, dot_token, .none);
++            try renderIdentifier(r, name_token, space, .eagerly_unquote);
++        },
++
+         .error_union,
+         .switch_range,
+         => {
+@@ -915,6 +925,8 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
+             return renderIdentifier(r, tree.nodeMainToken(node), space, .eagerly_unquote); // name
+         },
+ 
++        .fn_arrow => return renderFnArrow(r, node, space),
++
+         .fn_decl => unreachable,
+         .container_field => unreachable,
+         .container_field_init => unreachable,
+@@ -1757,6 +1769,75 @@ fn isOneLineFnProto(
+     return !hasDocComment(tree, after_last_param, rparen);
+ }
+ 
++fn renderFnArrow(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
++    const tree = r.tree;
++    const fn_proto, const body_node = tree.nodeData(node).node_and_node;
++    var buf: [1]Ast.Node.Index = undefined;
++    const full = tree.fullFnProto(&buf, fn_proto).?;
++    if (tree.tokenTag(full.ast.fn_token) == .identifier) {
++        try renderIdentifier(r, full.ast.fn_token, .space, .preserve_when_shadowing);
++        try renderToken(r, full.ast.fn_token + 1, .space); // =>
++        return renderExpression(r, body_node, space);
++    }
++    if (tree.tokenTag(full.ast.fn_token) == .keyword_fn) {
++        try renderToken(r, full.ast.fn_token, .none); // fn
++    }
++    try renderToken(r, full.lparen, .none); // (
++
++    var it = full.iterate(&tree);
++    var first = true;
++    while (it.next()) |param| {
++        const param_first = param.first_doc_comment orelse
++            param.comptime_noalias orelse
++            param.name_token orelse
++            param.anytype_ellipsis3 orelse
++            tree.firstToken(param.type_expr.?);
++        if (!first and tree.tokenTag(param_first - 1) == .comma) {
++            try renderToken(r, param_first - 1, .space);
++        }
++        first = false;
++        if (param.comptime_noalias) |tok| try renderToken(r, tok, .space);
++        if (param.name_token) |tok| {
++            if (param.type_expr != null or (param.anytype_ellipsis3 != null and tree.tokenTag(param.anytype_ellipsis3.?) == .keyword_anytype)) {
++                try renderIdentifier(r, tok, .none, .preserve_when_shadowing);
++                try renderToken(r, tok + 1, .space); // :
++            } else {
++                try renderIdentifier(r, tok, .none, .preserve_when_shadowing);
++                continue;
++            }
++        }
++        if (param.anytype_ellipsis3) |tok| {
++            try renderToken(r, tok, .none);
++        } else {
++            try renderExpression(r, param.type_expr.?, .none);
++        }
++    }
++
++    var tok = full.lparen + 1;
++    var depth: u32 = 1;
++    while (depth > 0) : (tok += 1) {
++        switch (tree.tokenTag(tok)) {
++            .l_paren => depth += 1,
++            .r_paren => depth -= 1,
++            else => {},
++        }
++    }
++    const rparen = tok - 1;
++    try renderToken(r, rparen, .space);
++    if (full.ast.return_type.unwrap()) |rt| {
++        const rt_first = tree.firstToken(rt);
++        if (tree.tokenTag(rt_first - 1) == .bang) {
++            try renderToken(r, rt_first - 1, .none);
++        }
++        try renderExpression(r, rt, .space);
++    }
++    const body_first = tree.firstToken(body_node);
++    if (tree.tokenTag(body_first - 1) == .equal_angle_bracket_right) {
++        try renderToken(r, body_first - 1, .space);
++    }
++    return renderExpression(r, body_node, space);
++}
++
+ fn renderFnProto(r: *Render, fn_proto: Ast.full.FnProto, space: Space) Error!void {
+     const tree = r.tree;
+     const ais = r.ais;
+diff --git a/lib/std/zig/AstGen.zig b/lib/std/zig/AstGen.zig
+index 0b98fcf2b9..b4371d2ea5 100644
+--- a/lib/std/zig/AstGen.zig
++++ b/lib/std/zig/AstGen.zig
+@@ -70,6 +70,33 @@ ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
+ /// data should be used to update this hasher. The result is the final source
+ /// hash of the enclosing declaration/etc.
+ src_hasher: std.zig.SrcHasher,
++/// Cached curried lambda capture specs populated while typing outer inferred lambdas.
++curried_lambdas: std.AutoHashMapUnmanaged(Ast.Node.Index, CurriedLambdaInfo) = .empty,
++/// Pre-scanned lambda return/error flags from `AstRlAnnotate`.
++lambda_infos: AstRlAnnotate.LambdaInfoMap = .empty,
++/// Pre-scanned local `var` declarations referenced from nested lambdas.
++captured_vars: AstRlAnnotate.CapturedVarSet = .empty,
++/// Active return-type inference context while lowering a lambda inside `typeof_scope`.
++typeof_return_ctx: ?TypeofReturnCtx = null,
++/// Enclosing inferred-return lambda node when lowering its runtime body, for curried instantiation.
++fn_curried_owner: Ast.Node.OptionalIndex = .none,
++
++const TypeofReturnCtx = struct {
++    fn_gz: *GenZir,
++    val_block: ?Zir.Inst.Index,
++    owner_node: Ast.Node.Index,
++};
++
++const CurriedCaptureSpec = struct {
++    name: Zir.NullTerminatedString,
++    field_name: Zir.NullTerminatedString,
++    is_mut_ptr: bool,
++};
++
++const CurriedLambdaInfo = struct {
++    captures: []const CurriedCaptureSpec,
++    owner_node: Ast.Node.Index,
++};
+ 
+ const InnerError = error{ OutOfMemory, AnalysisFail };
+ 
+@@ -146,7 +173,9 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+ 
+-    var nodes_need_rl = try AstRlAnnotate.annotate(gpa, arena.allocator(), tree);
++    var lambda_infos: AstRlAnnotate.LambdaInfoMap = .empty;
++    var captured_vars: AstRlAnnotate.CapturedVarSet = .empty;
++    var nodes_need_rl = try AstRlAnnotate.annotateExt(gpa, arena.allocator(), tree, &lambda_infos, &captured_vars);
+     defer nodes_need_rl.deinit(gpa);
+ 
+     var astgen: AstGen = .{
+@@ -154,6 +183,8 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
+         .arena = arena.allocator(),
+         .tree = &tree,
+         .nodes_need_rl = &nodes_need_rl,
++        .lambda_infos = lambda_infos,
++        .captured_vars = captured_vars,
+         .src_hasher = undefined, // `structDeclInner` for the root struct will set this
+     };
+     defer astgen.deinit(gpa);
+@@ -583,6 +614,8 @@ fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Ins
+         .fn_proto_one,
+         .fn_proto,
+         .fn_decl,
++        .fn_arrow,
++        .optional_field_access,
+         .anyframe_type,
+         .anyframe_literal,
+         .error_set_decl,
+@@ -841,6 +874,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
+         },
+         .@"return" => return ret(gz, scope, node),
+         .field_access => return fieldAccess(gz, scope, ri, node),
++        .optional_field_access => return optionalFieldAccessExpr(gz, scope, ri, node),
+ 
+         .if_simple,
+         .@"if",
+@@ -1152,6 +1186,8 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
+             var buf: [1]Ast.Node.Index = undefined;
+             return fnProtoExpr(gz, scope, ri, node, tree.fullFnProto(&buf, node).?);
+         },
++
++        .fn_arrow => return lambdaExpr(gz, scope, ri, node),
+     }
+ }
+ 
+@@ -1320,6 +1356,843 @@ fn fnProtoExpr(
+     return fnProtoExprInner(gz, scope, ri, node, fn_proto, false);
+ }
+ 
++fn ensureLambdaCapture(
++    astgen: *AstGen,
++    lc: *Scope.LambdaCapture,
++    ident_token: Ast.TokenIndex,
++    name_str_index: Zir.NullTerminatedString,
++) InnerError!?Scope.LambdaCaptureEntry {
++    if (lc.captures.get(name_str_index)) |existing| return existing;
++
++    var cur_scope = lc.parent;
++    find_outer: switch (cur_scope.unwrap()) {
++        .local_val => |lv| {
++            if (lv.name == name_str_index) {
++                lv.used = .fromToken(ident_token);
++                if (lv.is_used_or_discarded) |p| p.* = true;
++                const fname_slice = try std.fmt.allocPrint(astgen.arena, "__c{d}", .{lc.captures.count()});
++                const fname = try astgen.internSlice(fname_slice);
++                const entry: Scope.LambdaCaptureEntry = .{
++                    .field_name = fname,
++                    .source = .{ .local_val = lv },
++                    .is_mut_ptr = false,
++                };
++                try lc.captures.put(astgen.arena, name_str_index, entry);
++                return entry;
++            }
++            cur_scope = lv.parent;
++            continue :find_outer cur_scope.unwrap();
++        },
++        .local_ptr => |lp| {
++            if (lp.name == name_str_index) {
++                lp.used = .fromToken(ident_token);
++                const is_mut = lp.id_cat == .@"local variable";
++                if (is_mut) lp.used_as_lvalue = true;
++                const fname_slice = try std.fmt.allocPrint(astgen.arena, "__c{d}", .{lc.captures.count()});
++                const fname = try astgen.internSlice(fname_slice);
++                const entry: Scope.LambdaCaptureEntry = .{
++                    .field_name = fname,
++                    .source = .{ .local_ptr = lp },
++                    .is_mut_ptr = is_mut,
++                };
++                try lc.captures.put(astgen.arena, name_str_index, entry);
++                return entry;
++            }
++            cur_scope = lp.parent;
++            continue :find_outer cur_scope.unwrap();
++        },
++        .lambda_capture => |outer_lc| {
++            if (try ensureLambdaCapture(astgen, outer_lc, ident_token, name_str_index)) |outer_entry| {
++                const fname_slice = try std.fmt.allocPrint(astgen.arena, "__c{d}", .{lc.captures.count()});
++                const fname = try astgen.internSlice(fname_slice);
++                const entry: Scope.LambdaCaptureEntry = .{
++                    .field_name = fname,
++                    .source = .{ .outer_capture = .{
++                        .outer_lc = outer_lc,
++                        .outer_field_name = outer_entry.field_name,
++                    } },
++                    .is_mut_ptr = outer_entry.is_mut_ptr,
++                };
++                try lc.captures.put(astgen.arena, name_str_index, entry);
++                return entry;
++            }
++            return null;
++        },
++        .gen_zir => |gen_zir| {
++            cur_scope = gen_zir.parent;
++            continue :find_outer cur_scope.unwrap();
++        },
++        .defer_normal, .defer_error => |ds| {
++            cur_scope = ds.parent;
++            continue :find_outer cur_scope.unwrap();
++        },
++        .namespace => |ns| {
++            if (ns.decls.get(name_str_index) != null) return null;
++            cur_scope = ns.parent;
++            continue :find_outer cur_scope.unwrap();
++        },
++        .top => return null,
++    }
++}
++
++fn resolveLambdaCapture(
++    gz: *GenZir,
++    lc: *Scope.LambdaCapture,
++    ri: ResultInfo,
++    ident: Ast.Node.Index,
++    ident_token: Ast.TokenIndex,
++    name_str_index: Zir.NullTerminatedString,
++) InnerError!?Zir.Inst.Ref {
++    const entry = (try ensureLambdaCapture(gz.astgen, lc, ident_token, name_str_index)) orelse return null;
++    const env_ptr = try gz.addPlNode(.field_ptr, ident, Zir.Inst.Field{
++        .lhs = lc.current_self_ref,
++        .field_name_start = lc.env_str,
++    });
++    if (entry.is_mut_ptr) {
++        const ptr_inst = try gz.addPlNode(.field_ptr_load, ident, Zir.Inst.Field{
++            .lhs = env_ptr,
++            .field_name_start = entry.field_name,
++        });
++        switch (ri.rl) {
++            .ref, .ref_const, .ref_coerced_ty => return ptr_inst,
++            else => {
++                const loaded = try gz.addUnNode(.load, ptr_inst, ident);
++                return try rvalueNoCoercePreRef(gz, ri, loaded, ident);
++            },
++        }
++    } else {
++        if (ri.rl == .ref_const) {
++            return try gz.addPlNode(.field_ptr, ident, Zir.Inst.Field{
++                .lhs = env_ptr,
++                .field_name_start = entry.field_name,
++            });
++        }
++        const val = try gz.addPlNode(.field_ptr_load, ident, Zir.Inst.Field{
++            .lhs = env_ptr,
++            .field_name_start = entry.field_name,
++        });
++        return try rvalueNoCoercePreRef(gz, ri, val, ident);
++    }
++}
++
++fn resolveCapturedNameInScope(
++    gz: *GenZir,
++    scope: *Scope,
++    node: Ast.Node.Index,
++    name: Zir.NullTerminatedString,
++    is_mut_ptr: bool,
++) InnerError!Zir.Inst.Ref {
++    const astgen = gz.astgen;
++    const tok = astgen.tree.firstToken(node);
++    var cur = scope;
++    find_cap: switch (cur.unwrap()) {
++        .local_val => |lv| {
++            if (lv.name == name) {
++                lv.used = .fromToken(tok);
++                if (lv.is_used_or_discarded) |p| p.* = true;
++                return lv.inst;
++            }
++            cur = lv.parent;
++            continue :find_cap cur.unwrap();
++        },
++        .local_ptr => |lp| {
++            if (lp.name == name) {
++                lp.used = .fromToken(tok);
++                if (is_mut_ptr) {
++                    lp.used_as_lvalue = true;
++                    return lp.ptr;
++                }
++                return gz.addUnNode(.load, lp.ptr, node);
++            }
++            cur = lp.parent;
++            continue :find_cap cur.unwrap();
++        },
++        .lambda_capture => |outer_lc| {
++            if (try ensureLambdaCapture(astgen, outer_lc, tok, name)) |outer_entry| {
++                const env_ptr = try gz.addPlNode(.field_ptr, node, Zir.Inst.Field{
++                    .lhs = outer_lc.current_self_ref,
++                    .field_name_start = outer_lc.env_str,
++                });
++                return gz.addPlNode(.field_ptr_load, node, Zir.Inst.Field{
++                    .lhs = env_ptr,
++                    .field_name_start = outer_entry.field_name,
++                });
++            }
++            cur = outer_lc.parent;
++            continue :find_cap cur.unwrap();
++        },
++        .gen_zir => |g| {
++            cur = g.parent;
++            continue :find_cap cur.unwrap();
++        },
++        .defer_normal, .defer_error => |d| {
++            cur = d.parent;
++            continue :find_cap cur.unwrap();
++        },
++        .namespace => |ns| {
++            cur = ns.parent;
++            continue :find_cap cur.unwrap();
++        },
++        .top => unreachable,
++    }
++}
++
++fn instantiateCurriedLambda(
++    gz: *GenZir,
++    scope: *Scope,
++    ri: ResultInfo,
++    node: Ast.Node.Index,
++    target_ty: Zir.Inst.Ref,
++    spec: CurriedLambdaInfo,
++) InnerError!Zir.Inst.Ref {
++    const astgen = gz.astgen;
++    if (spec.captures.len == 0) {
++        const inst = try gz.addUnNode(.struct_init_empty, target_ty, node);
++        return rvalue(gz, ri, inst, node);
++    }
++
++    const env_str = try astgen.internSlice("__env");
++    const env_ty_inst = try gz.addPlNode(.struct_init_field_type, node, Zir.Inst.FieldType{
++        .container_type = target_ty,
++        .name_start = env_str,
++    });
++
++    const env_payload_idx = try addExtra(astgen, Zir.Inst.StructInit{
++        .abs_node = node,
++        .src_line = astgen.source_line,
++        .src_column = astgen.source_column,
++        .fields_len = @intCast(spec.captures.len),
++    });
++    const item_size = @typeInfo(Zir.Inst.StructInit.Item).@"struct".field_names.len;
++    var extra_idx = try reserveExtra(astgen, spec.captures.len * item_size);
++    for (spec.captures) |cap| {
++        const fty_inst = try gz.addPlNode(.struct_init_field_type, node, Zir.Inst.FieldType{
++            .container_type = env_ty_inst,
++            .name_start = cap.field_name,
++        });
++        const val = try resolveCapturedNameInScope(gz, scope, node, cap.name, cap.is_mut_ptr);
++        setExtra(astgen, extra_idx, Zir.Inst.StructInit.Item{
++            .field_type = fty_inst.toIndex().?,
++            .init = val,
++        });
++        extra_idx += item_size;
++    }
++    const env_init = try gz.addPlNodePayloadIndex(.struct_init, node, env_payload_idx);
++
++    const outer_payload_idx = try addExtra(astgen, Zir.Inst.StructInit{
++        .abs_node = node,
++        .src_line = astgen.source_line,
++        .src_column = astgen.source_column,
++        .fields_len = 1,
++    });
++    const outer_item_idx = try reserveExtra(astgen, item_size);
++    setExtra(astgen, outer_item_idx, Zir.Inst.StructInit.Item{
++        .field_type = env_ty_inst.toIndex().?,
++        .init = env_init,
++    });
++    const inst = try gz.addPlNodePayloadIndex(.struct_init, node, outer_payload_idx);
++    return rvalue(gz, ri, inst, node);
++}
++
++fn lambdaSelfPtrType(gz: *GenZir, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
++    const this_ref = try gz.addNodeExtended(.this, node);
++    const ptr_payload = try gz.astgen.addExtra(Zir.Inst.PtrType{
++        .elem_type = this_ref,
++        .src_node = gz.nodeIndexToRelative(node),
++    });
++    return gz.add(.{
++        .tag = .ptr_type,
++        .data = .{ .ptr_type = .{
++            .flags = .{
++                .is_allowzero = false,
++                .is_mutable = false,
++                .is_volatile = false,
++                .has_sentinel = false,
++                .has_align = false,
++                .has_addrspace = false,
++                .has_bit_range = false,
++            },
++            .size = .one,
++            .payload_index = ptr_payload,
++        } },
++    });
++}
++
++fn lambdaExpr(
++    gz: *GenZir,
++    scope: *Scope,
++    ri: ResultInfo,
++    node: Ast.Node.Index,
++) InnerError!Zir.Inst.Ref {
++    const astgen = gz.astgen;
++    const gpa = astgen.gpa;
++    const tree = astgen.tree;
++
++    if (!gz.is_typeof) {
++        if (astgen.curried_lambdas.fetchRemove(node)) |kv| {
++            if (ri.ctx == .@"return" and
++                ri.rl == .coerced_ty and
++                astgen.fn_ret_ty != .none and
++                ri.rl.coerced_ty == astgen.fn_ret_ty and
++                astgen.fn_curried_owner == kv.value.owner_node.toOptional())
++            {
++                return instantiateCurriedLambda(gz, scope, ri, node, ri.rl.coerced_ty, kv.value);
++            }
++        }
++    }
++
++    const outer_trc = astgen.typeof_return_ctx;
++    astgen.typeof_return_ctx = null;
++    defer astgen.typeof_return_ctx = outer_trc;
++
++    const fn_proto_node, const body_node = tree.nodeData(node).node_and_node;
++    var proto_buf: [1]Ast.Node.Index = undefined;
++    const fn_proto = tree.fullFnProto(&proto_buf, fn_proto_node).?;
++
++    astgen.advanceSourceCursorToNode(node);
++    const decl_inst = try gz.reserveInstructionIndex();
++    const decl_gz_pos = gz.instructions.items.len - 1;
++    const src_line = astgen.source_line;
++    const src_column = astgen.source_column;
++
++    const env_str = try astgen.internSlice("__env");
++    const self_str = try astgen.internSlice("__self");
++    const call_str = try astgen.internSlice("call");
++
++    var namespace: Scope.Namespace = .{
++        .parent = scope,
++        .node = node,
++        .inst = decl_inst,
++        .declaring_gz = gz,
++        .maybe_generic = astgen.within_fn,
++    };
++    defer namespace.deinit(gpa);
++
++    var lc: Scope.LambdaCapture = .{
++        .parent = &namespace.base,
++        .env_str = env_str,
++    };
++
++    var block_scope: GenZir = .{
++        .parent = &lc.base,
++        .src_baseline = node,
++        .decl_line = gz.decl_line,
++        .astgen = astgen,
++        .is_comptime = true,
++        .instructions = gz.instructions,
++        .instructions_top = gz.instructions.items.len,
++    };
++    defer block_scope.unstack();
++
++    var scratch: Scratch = .init(astgen);
++    defer scratch.reset();
++
++    var wip_decls: WipDecls = try .init(&scratch, 1);
++
++    // Reserve `fields_len = 1` slot upfront? Only know after generating `call`.
++    // Emit the `pub fn call` declaration first, then write field slots + `__env` type body.
++    {
++        const call_decl_inst = try block_scope.makeDeclaration(node);
++        wip_decls.nextDecl(call_decl_inst);
++
++        const prev_within_fn = astgen.within_fn;
++        defer astgen.within_fn = prev_within_fn;
++        astgen.within_fn = true;
++
++        var type_gz: GenZir = .{
++            .is_comptime = true,
++            .src_baseline = node,
++            .decl_line = astgen.source_line,
++            .parent = &lc.base,
++            .astgen = astgen,
++            .instructions = block_scope.instructions,
++            .instructions_top = block_scope.instructions.items.len,
++        };
++        defer type_gz.unstack();
++
++        var align_gz = type_gz.makeSubBlock(&lc.base);
++        defer align_gz.unstack();
++        var linksection_gz = align_gz.makeSubBlock(&lc.base);
++        defer linksection_gz.unstack();
++        var addrspace_gz = linksection_gz.makeSubBlock(&lc.base);
++        defer addrspace_gz.unstack();
++        var value_gz = addrspace_gz.makeSubBlock(&lc.base);
++        defer value_gz.unstack();
++
++        const saved_cursor = astgen.saveSourceCursor();
++        const fn_token = fn_proto.ast.fn_token;
++        const explicit_ret = fn_proto.ast.return_type.unwrap();
++        const is_unlabeled_block = switch (tree.nodeTag(body_node)) {
++            .block, .block_semicolon, .block_two, .block_two_semicolon => tree.tokenTag(tree.firstToken(body_node)) == .l_brace,
++            else => false,
++        };
++        const lam_info = astgen.lambda_infos.get(node) orelse AstRlAnnotate.LambdaInfo{};
++        const is_err_expr_body = !is_unlabeled_block and tree.nodeTag(body_node) == .error_value;
++        const is_inferred_error = if (explicit_ret) |rt|
++            tree.tokenTag(tree.firstToken(rt) - 1) == .bang
++        else
++            (lam_info.has_error or is_err_expr_body);
++
++        var param_insts: std.ArrayList(Zir.Inst.Index) = try .initCapacity(astgen.arena, fn_proto.ast.params.len + 1);
++        var params_scope: *Scope = &lc.base;
++        var has_generic_param = false;
++        var any_param_used = false;
++
++        // Parameter 0: `__self: *const @This()`
++        const self_param_inst: Zir.Inst.Ref = blk: {
++            var self_param_gz = value_gz.makeSubBlock(&lc.base);
++            defer self_param_gz.unstack();
++            const self_ptr_ty = try lambdaSelfPtrType(&self_param_gz, node);
++            const expected_inst: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len + 1));
++            _ = try self_param_gz.addBreakWithSrcNode(.break_inline, expected_inst, self_ptr_ty, node);
++            const inst = try value_gz.addParam(&self_param_gz, param_insts.items, false, .param, fn_token, self_str);
++            assert(expected_inst == inst);
++            break :blk inst.toRef();
++        };
++        var self_scope: Scope.LocalVal = .{
++            .parent = params_scope,
++            .gen_zir = &value_gz,
++            .name = self_str,
++            .inst = self_param_inst,
++            .token_src = fn_token,
++            .used = .fromToken(fn_token),
++            .id_cat = .@"function parameter",
++        };
++        params_scope = &self_scope.base;
++        try param_insts.append(astgen.arena, self_param_inst.toIndex().?);
++
++        // User lambda parameters
++        const ConcreteParam = struct {
++            name: Zir.NullTerminatedString,
++            token_src: Ast.TokenIndex,
++            type_expr: Ast.Node.Index,
++        };
++        var concrete_params: std.ArrayList(ConcreteParam) = .empty;
++        var noalias_bits: u32 = 0;
++        var param_type_i: usize = 1;
++        {
++            var it = fn_proto.iterate(tree);
++            while (it.next()) |param| : (param_type_i += 1) {
++                const is_comptime = if (param.comptime_noalias) |token| switch (tree.tokenTag(token)) {
++                    .keyword_noalias => is_comptime: {
++                        noalias_bits |= @as(u32, 1) << (std.math.cast(u5, param_type_i) orelse
++                            return astgen.failTok(token, "too many noalias parameters", .{}));
++                        break :is_comptime false;
++                    },
++                    .keyword_comptime => true,
++                    else => false,
++                } else false;
++
++                const is_untyped_or_anytype = param.anytype_ellipsis3 != null;
++                if (is_untyped_or_anytype or is_comptime) has_generic_param = true;
++
++                const param_name: Zir.NullTerminatedString = if (param.name_token) |name_tok| blk: {
++                    const name_bytes = tree.tokenSlice(name_tok);
++                    if (mem.eql(u8, "_", name_bytes)) break :blk .empty;
++                    const pname = try astgen.identAsString(name_tok);
++                    try astgen.detectLocalShadowing(params_scope, pname, name_tok, name_bytes, .@"function parameter");
++                    break :blk pname;
++                } else return astgen.failNode(param.type_expr orelse node, "lambda parameter must have a name", .{});
++
++                const param_inst = if (is_untyped_or_anytype) p: {
++                    const tok = param.name_token orelse param.anytype_ellipsis3.?;
++                    const tag: Zir.Inst.Tag = if (is_comptime) .param_anytype_comptime else .param_anytype;
++                    break :p try value_gz.addStrTok(tag, param_name, tok);
++                } else p: {
++                    const param_type_node = param.type_expr.?;
++                    any_param_used = false;
++                    var param_gz = value_gz.makeSubBlock(&lc.base);
++                    defer param_gz.unstack();
++                    const param_type = try fullBodyExpr(&param_gz, params_scope, coerced_type_ri, param_type_node, .normal);
++                    const param_inst_expected: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len + 1));
++                    _ = try param_gz.addBreakWithSrcNode(.break_inline, param_inst_expected, param_type, param_type_node);
++                    if (any_param_used) has_generic_param = true;
++                    const name_tok = param.name_token orelse tree.nodeMainToken(param_type_node);
++                    const tag: Zir.Inst.Tag = if (is_comptime) .param_comptime else .param;
++                    const pinst = try value_gz.addParam(&param_gz, param_insts.items, any_param_used, tag, name_tok, param_name);
++                    assert(param_inst_expected == pinst);
++                    if (param_name != .empty) {
++                        try concrete_params.append(astgen.arena, .{
++                            .name = param_name,
++                            .token_src = name_tok,
++                            .type_expr = param_type_node,
++                        });
++                    }
++                    break :p pinst.toRef();
++                };
++
++                if (param_name == .empty) continue;
++                const sub_scope = try astgen.arena.create(Scope.LocalVal);
++                sub_scope.* = .{
++                    .parent = params_scope,
++                    .gen_zir = &value_gz,
++                    .name = param_name,
++                    .inst = param_inst,
++                    .token_src = param.name_token.?,
++                    .id_cat = .@"function parameter",
++                    .is_used_or_discarded = &any_param_used,
++                };
++                params_scope = &sub_scope.base;
++                try param_insts.append(astgen.arena, param_inst.toIndex().?);
++            }
++        }
++
++        // Return type
++        var ret_gz = value_gz.makeSubBlock(params_scope);
++        defer ret_gz.unstack();
++        any_param_used = false;
++        var ret_param_refs: []Zir.Inst.Index = &.{};
++        var ret_ty_is_generic = false;
++        const ret_ref: Zir.Inst.Ref = if (explicit_ret) |rt| r: {
++            const inst = try fullBodyExpr(&ret_gz, params_scope, coerced_type_ri, rt, .normal);
++            if (ret_gz.instructionsSlice().len == 0) break :r inst;
++            _ = try ret_gz.addBreak(.break_inline, @fromBackingInt(@intCast(0)), inst);
++            ret_param_refs = try astgen.fetchRemoveRefEntries(param_insts.items);
++            ret_ty_is_generic = any_param_used;
++            break :r inst;
++        } else if ((is_unlabeled_block and !lam_info.has_value_return) or is_err_expr_body) r: {
++            break :r .void_type;
++        } else r: {
++            const typeof_inst = try ret_gz.makeBlockInst(.typeof_builtin, node);
++            var typeof_scope = ret_gz.makeSubBlock(&lc.base);
++            typeof_scope.is_comptime = false;
++            typeof_scope.is_typeof = true;
++            defer typeof_scope.unstack();
++            defer astgen.typeof_return_ctx = null;
++
++            const infer_body = struct {
++                fn run(
++                    ag: *AstGen,
++                    ts: *GenZir,
++                    t_inst: Zir.Inst.Index,
++                    target_params: *Scope,
++                    body_nd: Ast.Node.Index,
++                    lam_nd: Ast.Node.Index,
++                    is_blk: bool,
++                ) InnerError!void {
++                    if (is_blk) {
++                        const val_block = try ts.makeBlockInst(.block, lam_nd);
++                        var val_sub = ts.makeSubBlock(target_params);
++                        val_sub.setBreakResultInfo(.{ .rl = .none });
++                        defer val_sub.unstack();
++                        ag.typeof_return_ctx = .{ .fn_gz = ts, .val_block = val_block, .owner_node = lam_nd };
++                        _ = try fullBodyExpr(&val_sub, target_params, .{ .rl = .none }, body_nd, .normal);
++                        if (!val_sub.endsWithNoReturn()) {
++                            _ = try val_sub.addBreak(.@"break", val_block, .void_value);
++                        }
++                        try val_sub.setBlockBody(val_block);
++                        try ts.instructions.append(ag.gpa, val_block);
++                        _ = try ts.addBreak(.break_inline, t_inst, val_block.toRef());
++                    } else {
++                        ag.typeof_return_ctx = .{ .fn_gz = ts, .val_block = null, .owner_node = lam_nd };
++                        const ty_expr = try reachableExpr(ts, target_params, .{ .rl = .none }, body_nd, lam_nd);
++                        if (!ts.refIsNoReturn(ty_expr)) {
++                            _ = try ts.addBreak(.break_inline, t_inst, ty_expr);
++                        }
++                    }
++                }
++            }.run;
++
++            if (!has_generic_param) {
++                astgen.restoreSourceCursor(saved_cursor);
++                const self_ty = try lambdaSelfPtrType(&typeof_scope, node);
++                const self_alloc = try typeof_scope.addUnNode(.alloc, self_ty, node);
++                lc.current_self_ref = try typeof_scope.addUnNode(.load, self_alloc, node);
++
++                var typeof_params_scope: *Scope = &lc.base;
++                for (concrete_params.items) |cp| {
++                    const pty = try typeExpr(&typeof_scope, typeof_params_scope, cp.type_expr);
++                    const palloc = try typeof_scope.addUnNode(.alloc, pty, node);
++                    const pval = try typeof_scope.addUnNode(.load, palloc, node);
++                    const lv = try astgen.arena.create(Scope.LocalVal);
++                    lv.* = .{
++                        .parent = typeof_params_scope,
++                        .gen_zir = &typeof_scope,
++                        .name = cp.name,
++                        .inst = pval,
++                        .token_src = cp.token_src,
++                        .used = .fromToken(cp.token_src),
++                        .id_cat = .@"function parameter",
++                    };
++                    typeof_params_scope = &lv.base;
++                }
++                astgen.restoreSourceCursor(saved_cursor);
++                try infer_body(astgen, &typeof_scope, typeof_inst, typeof_params_scope, body_node, node, is_unlabeled_block);
++                ret_param_refs = &.{};
++                ret_ty_is_generic = false;
++            } else {
++                lc.current_self_ref = self_param_inst;
++                astgen.restoreSourceCursor(saved_cursor);
++                try infer_body(astgen, &typeof_scope, typeof_inst, params_scope, body_node, node, is_unlabeled_block);
++                ret_param_refs = try astgen.fetchRemoveRefEntries(param_insts.items);
++                ret_ty_is_generic = true;
++            }
++            try typeof_scope.setBlockBody(typeof_inst);
++            try ret_gz.instructions.append(gpa, typeof_inst);
++            _ = try ret_gz.addBreak(.break_inline, @fromBackingInt(@intCast(0)), typeof_inst.toRef());
++            break :r typeof_inst.toRef();
++        };
++
++        var cc_gz = value_gz.makeSubBlock(&lc.base);
++        defer cc_gz.unstack();
++
++        var body_gz: GenZir = .{
++            .is_comptime = false,
++            .src_baseline = node,
++            .decl_line = value_gz.decl_line,
++            .parent = params_scope,
++            .astgen = astgen,
++            .instructions = value_gz.instructions,
++            .instructions_top = value_gz.instructions.items.len,
++        };
++        defer body_gz.unstack();
++
++        lc.current_self_ref = self_param_inst;
++
++        const prev_fn_block = astgen.fn_block;
++        const prev_fn_ret_ty = astgen.fn_ret_ty;
++        const prev_var_args = astgen.fn_var_args;
++        const prev_curried_owner = astgen.fn_curried_owner;
++        defer {
++            astgen.fn_block = prev_fn_block;
++            astgen.fn_ret_ty = prev_fn_ret_ty;
++            astgen.fn_var_args = prev_var_args;
++            astgen.fn_curried_owner = prev_curried_owner;
++        }
++        astgen.fn_block = &body_gz;
++        astgen.fn_ret_ty = if (explicit_ret == null and is_unlabeled_block and !lam_info.has_value_return and !is_inferred_error)
++            .void_type
++        else if (is_inferred_error or ret_ref.toIndex() != null)
++            try body_gz.addNode(.ret_type, node)
++        else
++            ret_ref;
++        astgen.fn_var_args = false;
++        astgen.fn_curried_owner = if (explicit_ret == null and ret_ref != .void_type) node.toOptional() else .none;
++
++        astgen.restoreSourceCursor(saved_cursor);
++        astgen.advanceSourceCursorToNode(body_node);
++        const lbrace_line = astgen.source_line - value_gz.decl_line;
++        const lbrace_column = astgen.source_column;
++
++        if (explicit_ret == null and is_err_expr_body) {
++            const ident_token = tree.nodeMainToken(body_node) + 2;
++            const err_name_str_index = try astgen.identAsString(ident_token);
++            if (!body_gz.is_comptime) {
++                try emitDbgNode(&body_gz, body_node);
++                try emitDbgStmt(&body_gz, .{ astgen.source_line - value_gz.decl_line, astgen.source_column });
++            }
++            try checkUsed(&value_gz, &lc.base, params_scope);
++            _ = try body_gz.addStrTok(.ret_err_value, err_name_str_index, ident_token);
++        } else if (explicit_ret != null or is_unlabeled_block) {
++            if (!is_unlabeled_block and !body_gz.is_comptime) {
++                try emitDbgNode(&body_gz, body_node);
++            }
++            _ = try fullBodyExpr(&body_gz, &body_gz.base, .{ .rl = .none }, body_node, .allow_branch_hint);
++            try checkUsed(&value_gz, &lc.base, params_scope);
++            if (!body_gz.endsWithNoReturn()) {
++                _ = try body_gz.addRestoreErrRetIndex(.ret, .always, node);
++                _ = try body_gz.addUnTok(.ret_implicit, .void_value, tree.lastToken(body_node));
++            }
++        } else {
++            if (!body_gz.is_comptime) {
++                try emitDbgNode(&body_gz, body_node);
++            }
++            const ret_ri: ResultInfo = .{
++                .rl = .{ .coerced_ty = astgen.fn_ret_ty },
++                .ctx = .@"return",
++            };
++            const operand = try reachableExpr(&body_gz, &body_gz.base, ret_ri, body_node, node);
++            try checkUsed(&value_gz, &lc.base, params_scope);
++            if (!body_gz.endsWithNoReturn()) {
++                _ = try body_gz.addRestoreErrRetIndex(.ret, .always, node);
++                try body_gz.addRet(ret_ri, operand, node);
++            }
++        }
++
++        var proto_hasher = astgen.src_hasher;
++        proto_hasher.update(tree.getNodeSource(fn_proto_node));
++        var proto_hash: std.zig.SrcHash = undefined;
++        proto_hasher.final(&proto_hash);
++
++        const func_inst = try value_gz.addFunc(.{
++            .src_node = node,
++            .cc_ref = .none,
++            .cc_gz = &cc_gz,
++            .ret_ref = ret_ref,
++            .ret_gz = &ret_gz,
++            .ret_param_refs = ret_param_refs,
++            .ret_ty_is_generic = ret_ty_is_generic,
++            .lbrace_line = lbrace_line,
++            .lbrace_column = lbrace_column,
++            .param_block = call_decl_inst,
++            .param_insts = param_insts.items,
++            .body_gz = &body_gz,
++            .is_var_args = false,
++            .is_inferred_error = is_inferred_error,
++            .is_noinline = false,
++            .noalias_bits = noalias_bits,
++            .proto_hash = proto_hash,
++        });
++        _ = try value_gz.addBreakWithSrcNode(.break_inline, call_decl_inst, func_inst, node);
++
++        const saved_hasher = astgen.src_hasher;
++        defer astgen.src_hasher = saved_hasher;
++        astgen.src_hasher = std.zig.SrcHasher.init(.{});
++        astgen.src_hasher.update(tree.getNodeSource(node));
++        var decl_hash: std.zig.SrcHash = undefined;
++        astgen.src_hasher.final(&decl_hash);
++        try setDeclaration(call_decl_inst, .{
++            .src_hash = decl_hash,
++            .src_line = type_gz.decl_line,
++            .src_column = src_column,
++            .kind = .@"const",
++            .name = call_str,
++            .is_pub = true,
++            .is_threadlocal = false,
++            .linkage = .normal,
++            .type_gz = &type_gz,
++            .align_gz = &align_gz,
++            .linksection_gz = &linksection_gz,
++            .addrspace_gz = &addrspace_gz,
++            .value_gz = &value_gz,
++        });
++    }
++
++    const num_caps = lc.captures.count();
++    const fields_len: u32 = if (num_caps > 0) 1 else 0;
++    const field_names = try scratch.addSlice(fields_len);
++    const field_type_body_lens = try scratch.addSlice(fields_len);
++
++    var env_cap_idx: u16 = 0;
++    if (num_caps > 0) {
++        field_names.get(astgen)[0] = @backingInt(env_str);
++        env_cap_idx = @intCast(namespace.captures.count());
++
++        const typeof_inst = try block_scope.makeBlockInst(.typeof_builtin, node);
++        var typeof_scope = block_scope.makeSubBlock(&namespace.base);
++        typeof_scope.is_comptime = false;
++        typeof_scope.is_typeof = true;
++        const cap_val = try typeof_scope.addExtendedNodeSmall(.closure_get, node, env_cap_idx);
++        _ = try typeof_scope.addBreak(.break_inline, typeof_inst, cap_val);
++        try typeof_scope.setBlockBody(typeof_inst);
++        try block_scope.instructions.append(gpa, typeof_inst);
++        _ = try block_scope.addBreak(.break_inline, decl_inst, typeof_inst.toRef());
++
++        const body_len = try scratch.appendBodyWithFixups(block_scope.instructionsSlice());
++        field_type_body_lens.get(astgen)[0] = body_len;
++        block_scope.instructions.items.len = block_scope.instructions_top;
++    }
++
++    wip_decls.finish();
++    block_scope.unstack();
++
++    if (gz.is_typeof) {
++        if (outer_trc) |trc| {
++            const specs = try astgen.arena.alloc(CurriedCaptureSpec, num_caps);
++            for (lc.captures.keys(), lc.captures.values(), specs) |cap_name, entry, *dst| {
++                dst.* = .{
++                    .name = cap_name,
++                    .field_name = entry.field_name,
++                    .is_mut_ptr = entry.is_mut_ptr,
++                };
++            }
++            try astgen.curried_lambdas.put(astgen.arena, node, .{
++                .captures = specs,
++                .owner_node = trc.owner_node,
++            });
++        }
++    }
++
++    var env_val: Zir.Inst.Ref = .none;
++    if (num_caps > 0) {
++        const item_size = @typeInfo(Zir.Inst.StructInitAnon.Item).@"struct".field_names.len;
++        const env_payload = try addExtra(astgen, Zir.Inst.StructInitAnon{
++            .abs_node = node,
++            .src_line = src_line,
++            .src_column = src_column,
++            .fields_len = @intCast(num_caps),
++        });
++        var extra_idx = try reserveExtra(astgen, num_caps * item_size);
++        for (lc.captures.values()) |entry| {
++            const val: Zir.Inst.Ref = switch (entry.source) {
++                .local_val => |lv| lv.inst,
++                .local_ptr => |lp| if (entry.is_mut_ptr) lp.ptr else try gz.addUnNode(.load, lp.ptr, node),
++                .outer_capture => |oc| outer: {
++                    const outer_env_ptr = try gz.addPlNode(.field_ptr, node, Zir.Inst.Field{
++                        .lhs = oc.outer_lc.current_self_ref,
++                        .field_name_start = oc.outer_lc.env_str,
++                    });
++                    break :outer try gz.addPlNode(.field_ptr_load, node, Zir.Inst.Field{
++                        .lhs = outer_env_ptr,
++                        .field_name_start = oc.outer_field_name,
++                    });
++                },
++            };
++            setExtra(astgen, extra_idx, Zir.Inst.StructInitAnon.Item{
++                .field_name = entry.field_name,
++                .init = val,
++            });
++            extra_idx += item_size;
++        }
++        env_val = try gz.addPlNodePayloadIndex(.struct_init_anon, node, env_payload);
++        // Move `decl_inst` after `env_val` so captured `env_val` dominates `struct_decl`.
++        std.mem.copyForwards(
++            Zir.Inst.Index,
++            gz.instructions.items[decl_gz_pos .. gz.instructions.items.len - 1],
++            gz.instructions.items[decl_gz_pos + 1 ..],
++        );
++        gz.instructions.items[gz.instructions.items.len - 1] = decl_inst;
++        try namespace.captures.put(gpa, .wrap(.{ .instruction = env_val.toIndex().? }), env_str);
++    }
++
++    var fields_hash: std.zig.SrcHash = undefined;
++    astgen.src_hasher.update(tree.getNodeSource(node));
++    astgen.src_hasher.final(&fields_hash);
++
++    try gz.setStruct(decl_inst, .{
++        .src_line = src_line,
++        .src_column = src_column,
++        .src_node = node,
++        .name_strat = .anon,
++        .arg_baseline_src_node = .none,
++        .fields_baseline_src_node = if (fields_len > 0) node.toOptional() else .none,
++        .layout = .auto,
++        .backing_int_type_body_len = null,
++        .decls_len = 1,
++        .fields_len = fields_len,
++        .any_field_aligns = false,
++        .any_field_defaults = false,
++        .any_comptime_fields = false,
++        .fields_hash = fields_hash,
++        .captures = namespace.captures.keys(),
++        .capture_names = namespace.captures.values(),
++        .remaining = scratch.all().get(astgen),
++    });
++
++    if (num_caps == 0) {
++        const instance = try gz.addUnNode(.struct_init_empty, decl_inst.toRef(), node);
++        return rvalue(gz, ri, instance, node);
++    }
++
++    const field_ty_inst = try gz.addPlNode(.struct_init_field_type, node, Zir.Inst.FieldType{
++        .container_type = decl_inst.toRef(),
++        .name_start = env_str,
++    });
++    const init_payload = try addExtra(astgen, Zir.Inst.StructInit{
++        .abs_node = node,
++        .src_line = src_line,
++        .src_column = src_column,
++        .fields_len = 1,
++    });
++    const item_idx = try reserveExtra(astgen, @typeInfo(Zir.Inst.StructInit.Item).@"struct".field_names.len);
++    setExtra(astgen, item_idx, Zir.Inst.StructInit.Item{
++        .field_type = field_ty_inst.toIndex().?,
++        .init = env_val,
++    });
++    const instance = try gz.addPlNodePayloadIndex(.struct_init, node, init_payload);
++    return rvalue(gz, ri, instance, node);
++}
++
+ fn fnProtoExprInner(
+     gz: *GenZir,
+     scope: *Scope,
+@@ -2241,7 +3114,7 @@ fn breakExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) Inn
+         .local_val => |local_val| continue :find_scope local_val.parent.unwrap(),
+         .local_ptr => |local_ptr| continue :find_scope local_ptr.parent.unwrap(),
+         .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
+-        .namespace => {
++        .lambda_capture, .namespace => {
+             if (opt_break_label.unwrap()) |break_label| {
+                 const label_name = try astgen.identifierTokenString(break_label);
+                 return astgen.failTok(break_label, "label not found: '{s}'", .{label_name});
+@@ -2352,7 +3225,7 @@ fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index)
+         .local_val => |local_val| continue :find_scope local_val.parent.unwrap(),
+         .local_ptr => |local_ptr| continue :find_scope local_ptr.parent.unwrap(),
+         .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
+-        .namespace => {
++        .lambda_capture, .namespace => {
+             if (opt_break_label.unwrap()) |break_label| {
+                 const label_name = try astgen.identifierTokenString(break_label);
+                 return astgen.failTok(break_label, "label not found: '{s}'", .{label_name});
+@@ -2467,7 +3340,7 @@ fn checkLabelRedefinition(astgen: *AstGen, parent_scope: *Scope, label: Ast.Toke
+         .local_val => |local_val| continue :find_scope local_val.parent.unwrap(),
+         .local_ptr => |local_ptr| continue :find_scope local_ptr.parent.unwrap(),
+         .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
+-        .namespace => break :find_scope,
++        .lambda_capture, .namespace => break :find_scope,
+         .top => unreachable,
+     }
+ }
+@@ -2982,6 +3855,7 @@ fn anyErrdefers(outer_scope: *Scope, inner_scope: *Scope) bool {
+             .local_ptr => |local_ptr| scope = local_ptr.parent,
+             .defer_normal => |defer_normal| scope = defer_normal.parent,
+             .defer_error => return true,
++            .lambda_capture => |lc| scope = lc.parent,
+             .namespace => unreachable,
+             .top => unreachable,
+         }
+@@ -3014,6 +3888,7 @@ fn genDefers(
+                     },
+                 }
+             },
++            .lambda_capture => |lc| scope = lc.parent,
+             .namespace => unreachable,
+             .top => unreachable,
+         }
+@@ -3055,6 +3930,7 @@ fn checkUsed(gz: *GenZir, outer_scope: *Scope, inner_scope: *Scope) InnerError!v
+                 scope = s.parent;
+             },
+             .defer_normal, .defer_error => |defer_scope| scope = defer_scope.parent,
++            .lambda_capture => |lc| scope = lc.parent,
+             .namespace => unreachable,
+             .top => unreachable,
+         }
+@@ -3308,9 +4184,15 @@ fn varDecl(
+                 node,
+                 if (var_decl.comptime_token != null) .comptime_keyword else null,
+             );
+-            const final_ptr: Zir.Inst.Ref = if (resolve_inferred) ptr: {
++            var final_ptr: Zir.Inst.Ref = if (resolve_inferred) ptr: {
+                 break :ptr try gz.addUnNode(.resolve_inferred_alloc, alloc, node);
+             } else alloc;
++            if (!is_comptime and !gz.is_typeof and align_inst == .none and astgen.captured_vars.contains(node)) {
++                final_ptr = try gz.addExtendedPayload(.promote_captured_var, Zir.Inst.UnNode{
++                    .node = gz.nodeIndexToRelative(node),
++                    .operand = final_ptr,
++                });
++            }
+ 
+             try gz.addDbgVar(.dbg_var_ptr, ident_name, final_ptr);
+ 
+@@ -3604,12 +4486,18 @@ fn assignDestructureMaybeDecls(
+         };
+ 
+         // If the alloc was inferred, resolve it. If the alloc was const, make it const.
+-        const final_ptr = if (resolve_inferred)
++        var final_ptr = if (resolve_inferred)
+             try gz.addUnNode(.resolve_inferred_alloc, raw_ptr, variable_node)
+         else if (is_const)
+             try gz.addUnNode(.make_ptr_const, raw_ptr, node)
+         else
+             raw_ptr;
++        if (!is_const and !is_comptime and !gz.is_typeof and full_var_decl.ast.align_node == .none and astgen.captured_vars.contains(variable_node)) {
++            final_ptr = try gz.addExtendedPayload(.promote_captured_var, Zir.Inst.UnNode{
++                .node = gz.nodeIndexToRelative(variable_node),
++                .operand = final_ptr,
++            });
++        }
+ 
+         const name_token = full_var_decl.ast.mut_token + 1;
+         const ident_name_raw = tree.tokenSlice(name_token);
+@@ -4341,11 +5229,14 @@ fn fnDeclInner(
+ 
+     const prev_fn_block = astgen.fn_block;
+     const prev_fn_ret_ty = astgen.fn_ret_ty;
++    const prev_curried_owner = astgen.fn_curried_owner;
+     defer {
+         astgen.fn_block = prev_fn_block;
+         astgen.fn_ret_ty = prev_fn_ret_ty;
++        astgen.fn_curried_owner = prev_curried_owner;
+     }
+     astgen.fn_block = &body_gz;
++    astgen.fn_curried_owner = .none;
+     astgen.fn_ret_ty = if (is_inferred_error or ret_ref.toIndex() != null) r: {
+         // We're essentially guaranteed to need the return type at some point,
+         // since the return type is likely not `void` or `noreturn` so there
+@@ -4704,6 +5595,7 @@ fn testDecl(
+                 },
+                 .gen_zir => |gen_zir| continue :find_scope gen_zir.parent.unwrap(),
+                 .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
++                .lambda_capture => |lc| continue :find_scope lc.parent.unwrap(),
+                 .namespace => |ns| {
+                     if (ns.decls.get(name_str_index)) |i| {
+                         if (found_already) |f| {
+@@ -4744,13 +5636,16 @@ fn testDecl(
+     const prev_within_fn = astgen.within_fn;
+     const prev_fn_block = astgen.fn_block;
+     const prev_fn_ret_ty = astgen.fn_ret_ty;
++    const prev_curried_owner = astgen.fn_curried_owner;
+     astgen.within_fn = true;
+     astgen.fn_block = &fn_block;
+     astgen.fn_ret_ty = .anyerror_void_error_union_type;
++    astgen.fn_curried_owner = .none;
+     defer {
+         astgen.within_fn = prev_within_fn;
+         astgen.fn_block = prev_fn_block;
+         astgen.fn_ret_ty = prev_fn_ret_ty;
++        astgen.fn_curried_owner = prev_curried_owner;
+     }
+ 
+     astgen.advanceSourceCursorToNode(body_node);
+@@ -5785,7 +6680,10 @@ fn tryExpr(
+ ) InnerError!Zir.Inst.Ref {
+     const astgen = parent_gz.astgen;
+ 
+-    const fn_block = astgen.fn_block orelse {
++    const fn_block = astgen.fn_block orelse if (parent_gz.is_typeof) blk: {
++        const trc = astgen.typeof_return_ctx orelse return astgen.failNode(node, "'try' outside function scope", .{});
++        break :blk trc.fn_gz;
++    } else {
+         return astgen.failNode(node, "'try' outside function scope", .{});
+     };
+ 
+@@ -5834,14 +6732,23 @@ fn tryExpr(
+     var else_scope = parent_gz.makeSubBlock(scope);
+     defer else_scope.unstack();
+ 
+-    const err_tag = switch (ri.rl) {
+-        .ref, .ref_const, .ref_coerced_ty => Zir.Inst.Tag.err_union_code_ptr,
+-        else => Zir.Inst.Tag.err_union_code,
+-    };
+-    const err_code = try else_scope.addUnNode(err_tag, operand, node);
+-    try genDefers(&else_scope, &fn_block.base, scope, .normal_and_error);
+-    try emitDbgStmt(&else_scope, try_lc);
+-    _ = try else_scope.addUnNode(.ret_node, err_code, node);
++    if (parent_gz.is_typeof and astgen.typeof_return_ctx != null) {
++        _ = try else_scope.addAsIndex(.{
++            .tag = .@"unreachable",
++            .data = .{ .@"unreachable" = .{
++                .src_node = else_scope.nodeIndexToRelative(node),
++            } },
++        });
++    } else {
++        const err_tag = switch (ri.rl) {
++            .ref, .ref_const, .ref_coerced_ty => Zir.Inst.Tag.err_union_code_ptr,
++            else => Zir.Inst.Tag.err_union_code,
++        };
++        const err_code = try else_scope.addUnNode(err_tag, operand, node);
++        try genDefers(&else_scope, &fn_block.base, scope, .normal_and_error);
++        try emitDbgStmt(&else_scope, try_lc);
++        _ = try else_scope.addUnNode(.ret_node, err_code, node);
++    }
+ 
+     try else_scope.setTryBody(try_inst, operand);
+     const result = try_inst.toRef();
+@@ -6014,6 +6921,234 @@ fn fieldAccess(
+     }
+ }
+ 
++fn optionalFieldAccessExpr(
++    parent_gz: *GenZir,
++    scope: *Scope,
++    ri: ResultInfo,
++    node: Ast.Node.Index,
++) InnerError!Zir.Inst.Ref {
++    const astgen = parent_gz.astgen;
++    const tree = astgen.tree;
++    const object_node, const field_ident = tree.nodeData(node).node_and_token;
++    const str_index = try astgen.identAsString(field_ident);
++
++    const block_ri: ResultInfo = .{
++        .rl = switch (ri.rl) {
++            .ptr => .{ .ty = (try ri.rl.resultType(parent_gz, node)).? },
++            .inferred_ptr, .ref, .ref_const, .ref_coerced_ty => .none,
++            else => ri.rl,
++        },
++        .ctx = ri.ctx,
++    };
++    const LocTag = @typeInfo(ResultInfo.Loc).@"union".tag_type.?;
++    const need_result_rvalue = @as(LocTag, block_ri.rl) != @as(LocTag, ri.rl);
++
++    var block_scope = parent_gz.makeSubBlock(scope);
++    block_scope.setBreakResultInfo(block_ri);
++    defer block_scope.unstack();
++
++    const optional = try expr(&block_scope, &block_scope.base, .{ .rl = .none }, object_node);
++    const bool_bit = try block_scope.addUnNode(.is_non_null, optional, object_node);
++    const condbr = try block_scope.addCondBr(.condbr, node);
++
++    const block = try parent_gz.makeBlockInst(.block, node);
++    try block_scope.setBlockBody(block);
++    try parent_gz.instructions.append(astgen.gpa, block);
++
++    var then_scope = parent_gz.makeSubBlock(scope);
++    defer then_scope.unstack();
++
++    const payload = try then_scope.addUnNode(.optional_payload_unsafe, optional, node);
++    const payload_ref = try then_scope.addUnTok(.ref, payload, tree.firstToken(node));
++    const field_val = try then_scope.addPlNode(.field_ptr_load, node, Zir.Inst.Field{
++        .lhs = payload_ref,
++        .field_name_start = str_index,
++    });
++    const opt_val = if (block_scope.break_result_info.rl == .none) peer: {
++        const payload_size: u32 = @typeInfo(Zir.Inst.TypeOfPeer).@"struct".field_names.len;
++        const p_idx = try reserveExtra(astgen, payload_size + 2);
++        const typeof_inst = try then_scope.addExtendedMultiOpPayloadIndex(.typeof_peer, p_idx, 2);
++        astgen.extra.items[p_idx + payload_size] = @backingInt(field_val);
++        astgen.extra.items[p_idx + payload_size + 1] = @backingInt(Zir.Inst.Ref.null_value);
++        var tp_scope = then_scope.makeSubBlock(scope);
++        tp_scope.is_comptime = false;
++        _ = try tp_scope.addBreak(.break_inline, typeof_inst.toIndex().?, .void_value);
++        const tp_body = tp_scope.instructionsSlice();
++        const tp_body_len = astgen.countBodyLenAfterFixups(tp_body);
++        astgen.setExtra(p_idx, Zir.Inst.TypeOfPeer{
++            .body_len = @intCast(tp_body_len),
++            .body_index = @intCast(astgen.extra.items.len),
++            .src_node = then_scope.nodeIndexToRelative(node),
++        });
++        try astgen.extra.ensureUnusedCapacity(astgen.gpa, tp_body_len);
++        astgen.appendBodyWithFixups(tp_body);
++        tp_scope.unstack();
++        break :peer try then_scope.addPlNode(.as_node, node, Zir.Inst.As{
++            .dest_type = typeof_inst,
++            .operand = field_val,
++        });
++    } else field_val;
++    const then_res = try rvalue(&then_scope, block_scope.break_result_info, opt_val, node);
++    _ = try then_scope.addBreakWithSrcNode(.@"break", block, then_res, node);
++
++    var else_scope = parent_gz.makeSubBlock(scope);
++    defer else_scope.unstack();
++
++    const else_res = try rvalue(&else_scope, block_scope.break_result_info, .null_value, node);
++    _ = try else_scope.addBreakWithSrcNode(.@"break", block, else_res, node);
++
++    try setCondBrPayload(condbr, bool_bit, &then_scope, &else_scope);
++
++    if (need_result_rvalue) {
++        return rvalue(parent_gz, ri, block.toRef(), node);
++    } else {
++        return block.toRef();
++    }
++}
++
++fn optionalFieldCallExpr(
++    parent_gz: *GenZir,
++    scope: *Scope,
++    ri: ResultInfo,
++    node: Ast.Node.Index,
++    call: Ast.full.Call,
++) InnerError!Zir.Inst.Ref {
++    const astgen = parent_gz.astgen;
++    const tree = astgen.tree;
++    const object_node, const field_ident = tree.nodeData(call.ast.fn_expr).node_and_token;
++    const str_index = try astgen.identAsString(field_ident);
++
++    const block_ri: ResultInfo = .{
++        .rl = switch (ri.rl) {
++            .ptr => .{ .ty = (try ri.rl.resultType(parent_gz, node)).? },
++            .inferred_ptr, .ref, .ref_const, .ref_coerced_ty => .none,
++            else => ri.rl,
++        },
++        .ctx = ri.ctx,
++    };
++    const LocTag = @typeInfo(ResultInfo.Loc).@"union".tag_type.?;
++    const need_result_rvalue = @as(LocTag, block_ri.rl) != @as(LocTag, ri.rl);
++
++    var block_scope = parent_gz.makeSubBlock(scope);
++    block_scope.setBreakResultInfo(block_ri);
++    defer block_scope.unstack();
++
++    const optional = try expr(&block_scope, &block_scope.base, .{ .rl = .none }, object_node);
++    const bool_bit = try block_scope.addUnNode(.is_non_null, optional, object_node);
++    const condbr = try block_scope.addCondBr(.condbr, node);
++
++    const block = try parent_gz.makeBlockInst(.block, node);
++    try block_scope.setBlockBody(block);
++    try parent_gz.instructions.append(astgen.gpa, block);
++
++    var then_scope = parent_gz.makeSubBlock(scope);
++    defer then_scope.unstack();
++
++    const payload = try then_scope.addUnNode(.optional_payload_unsafe, optional, call.ast.fn_expr);
++    const payload_ref = try then_scope.addUnTok(.ref, payload, tree.firstToken(call.ast.fn_expr));
++
++    const modifier: std.lang.CallModifier = if (parent_gz.nosuspend_node != .none) .no_suspend else .auto;
++
++    {
++        astgen.advanceSourceCursor(astgen.tree.tokenStart(call.ast.lparen));
++        const line = astgen.source_line - then_scope.decl_line;
++        const column = astgen.source_column;
++        try emitDbgStmtForceCurrentIndex(&then_scope, .{ line, column });
++    }
++
++    const call_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
++    const call_inst = call_index.toRef();
++    try then_scope.astgen.instructions.append(astgen.gpa, undefined);
++    try then_scope.instructions.append(astgen.gpa, call_index);
++
++    const scratch_top = astgen.scratch.items.len;
++    defer astgen.scratch.items.len = scratch_top;
++
++    var scratch_index = scratch_top;
++    try astgen.scratch.resize(astgen.gpa, scratch_top + call.ast.params.len);
++
++    for (call.ast.params) |param_node| {
++        var arg_block = then_scope.makeSubBlock(scope);
++        defer arg_block.unstack();
++
++        const arg_ref = try fullBodyExpr(&arg_block, &arg_block.base, .{ .rl = .{ .coerced_ty = call_inst }, .ctx = .fn_arg }, param_node, .normal);
++        _ = try arg_block.addBreakWithSrcNode(.break_inline, call_index, arg_ref, param_node);
++
++        const body = arg_block.instructionsSlice();
++        try astgen.scratch.ensureUnusedCapacity(astgen.gpa, countBodyLenAfterFixups(astgen, body));
++        appendBodyWithFixupsArrayList(astgen, &astgen.scratch, body);
++
++        astgen.scratch.items[scratch_index] = @intCast(astgen.scratch.items.len - scratch_top);
++        scratch_index += 1;
++    }
++
++    const propagate_error_trace = switch (ri.ctx) {
++        .error_handling_expr, .@"return", .fn_arg, .const_init => true,
++        else => false,
++    };
++
++    const payload_index = try addExtra(astgen, Zir.Inst.FieldCall{
++        .obj_ptr = payload_ref,
++        .field_name_start = str_index,
++        .flags = .{
++            .pop_error_return_trace = !propagate_error_trace,
++            .packed_modifier = @intCast(@backingInt(modifier)),
++            .args_len = @intCast(call.ast.params.len),
++        },
++    });
++    if (call.ast.params.len != 0) {
++        try astgen.extra.appendSlice(astgen.gpa, astgen.scratch.items[scratch_top..]);
++    }
++    then_scope.astgen.instructions.set(@backingInt(call_index), .{
++        .tag = .field_call,
++        .data = .{ .pl_node = .{
++            .src_node = then_scope.nodeIndexToRelative(node),
++            .payload_index = payload_index,
++        } },
++    });
++
++    const opt_val = if (block_scope.break_result_info.rl == .none) peer: {
++        const payload_size: u32 = @typeInfo(Zir.Inst.TypeOfPeer).@"struct".field_names.len;
++        const p_idx = try reserveExtra(astgen, payload_size + 2);
++        const typeof_inst = try then_scope.addExtendedMultiOpPayloadIndex(.typeof_peer, p_idx, 2);
++        astgen.extra.items[p_idx + payload_size] = @backingInt(call_inst);
++        astgen.extra.items[p_idx + payload_size + 1] = @backingInt(Zir.Inst.Ref.null_value);
++        var tp_scope = then_scope.makeSubBlock(scope);
++        tp_scope.is_comptime = false;
++        _ = try tp_scope.addBreak(.break_inline, typeof_inst.toIndex().?, .void_value);
++        const tp_body = tp_scope.instructionsSlice();
++        const tp_body_len = astgen.countBodyLenAfterFixups(tp_body);
++        astgen.setExtra(p_idx, Zir.Inst.TypeOfPeer{
++            .body_len = @intCast(tp_body_len),
++            .body_index = @intCast(astgen.extra.items.len),
++            .src_node = then_scope.nodeIndexToRelative(node),
++        });
++        try astgen.extra.ensureUnusedCapacity(astgen.gpa, tp_body_len);
++        astgen.appendBodyWithFixups(tp_body);
++        tp_scope.unstack();
++        break :peer try then_scope.addPlNode(.as_node, node, Zir.Inst.As{
++            .dest_type = typeof_inst,
++            .operand = call_inst,
++        });
++    } else call_inst;
++    const then_res = try rvalue(&then_scope, block_scope.break_result_info, opt_val, node);
++    _ = try then_scope.addBreakWithSrcNode(.@"break", block, then_res, node);
++
++    var else_scope = parent_gz.makeSubBlock(scope);
++    defer else_scope.unstack();
++
++    const else_res = try rvalue(&else_scope, block_scope.break_result_info, .null_value, node);
++    _ = try else_scope.addBreakWithSrcNode(.@"break", block, else_res, node);
++
++    try setCondBrPayload(condbr, bool_bit, &then_scope, &else_scope);
++
++    if (need_result_rvalue) {
++        return rvalue(parent_gz, ri, block.toRef(), node);
++    } else {
++        return block.toRef();
++    }
++}
++
+ fn addFieldAccess(
+     tag: Zir.Inst.Tag,
+     gz: *GenZir,
+@@ -6093,22 +7228,15 @@ fn simpleBinOp(
+ 
+     const lhs_node, const rhs_node = tree.nodeData(node).node_and_node;
+ 
+-    if (op_inst_tag == .cmp_neq or op_inst_tag == .cmp_eq) {
+-        const str = if (op_inst_tag == .cmp_eq) "==" else "!=";
+-        if (tree.nodeTag(lhs_node) == .string_literal or
+-            tree.nodeTag(rhs_node) == .string_literal)
+-            return astgen.failNode(node, "cannot compare strings with {s}", .{str});
+-    }
+-
+     const lhs = try reachableExpr(gz, scope, .{ .rl = .none }, lhs_node, node);
+     const cursor = switch (op_inst_tag) {
+-        .add, .sub, .mul, .div, .mod_rem => maybeAdvanceSourceCursorToMainToken(gz, node),
++        .add, .sub, .mul, .div, .mod_rem, .cmp_eq, .cmp_neq => maybeAdvanceSourceCursorToMainToken(gz, node),
+         else => undefined,
+     };
+     const rhs = try reachableExpr(gz, scope, .{ .rl = .none }, rhs_node, node);
+ 
+     switch (op_inst_tag) {
+-        .add, .sub, .mul, .div, .mod_rem => {
++        .add, .sub, .mul, .div, .mod_rem, .cmp_eq, .cmp_neq => {
+             try emitDbgStmt(gz, cursor);
+         },
+         else => {},
+@@ -6805,7 +7933,11 @@ fn forExpr(
+                 const start_is_zero = nodeIsTriviallyZero(tree, start_node);
+                 indexable_ref.* = if (start_is_zero) .none else start_val;
+             } else {
+-                const indexable = try expr(parent_gz, scope, .{ .rl = .none }, input);
++                const raw_indexable = try expr(parent_gz, scope, .{ .rl = .none }, input);
++                const indexable = if (is_inline) raw_indexable else try parent_gz.addExtendedPayload(.for_prepare, Zir.Inst.UnNode{
++                    .node = parent_gz.nodeIndexToRelative(input),
++                    .operand = raw_indexable,
++                });
+ 
+                 any_len_checks = true;
+                 indexable_ref.* = indexable;
+@@ -6853,10 +7985,33 @@ fn forExpr(
+     defer cond_scope.unstack();
+ 
+     // Check the condition.
+-    const cond = try cond_scope.addPlNode(.cmp_lt, node, Zir.Inst.Bin{
+-        .lhs = index,
+-        .rhs = len,
+-    });
++    const cond = if (is_inline)
++        try cond_scope.addPlNode(.cmp_lt, node, Zir.Inst.Bin{
++            .lhs = index,
++            .rhs = len,
++        })
++    else cond_blk: {
++        var non_range_count: usize = 0;
++        for (for_full.ast.inputs) |input| {
++            if (tree.nodeTag(input) != .for_range) non_range_count += 1;
++        }
++        const total_ops = 2 + non_range_count;
++        const payload_index = try addExtra(astgen, Zir.Inst.NodeMultiOp{
++            .src_node = cond_scope.nodeIndexToRelative(node),
++        });
++        var extra_index = try reserveExtra(astgen, total_ops);
++        astgen.extra.items[extra_index] = @backingInt(index);
++        extra_index += 1;
++        astgen.extra.items[extra_index] = @backingInt(len);
++        extra_index += 1;
++        for (for_full.ast.inputs, indexables) |input, indexable_ref| {
++            if (tree.nodeTag(input) != .for_range) {
++                astgen.extra.items[extra_index] = @backingInt(indexable_ref);
++                extra_index += 1;
++            }
++        }
++        break :cond_blk try cond_scope.addExtendedMultiOpPayloadIndex(.for_step, payload_index, total_ops);
++    };
+ 
+     const condbr_tag: Zir.Inst.Tag = if (is_inline) .condbr_inline else .condbr;
+     const condbr = try cond_scope.addCondBr(condbr_tag, node);
+@@ -7957,6 +9112,27 @@ fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref
+     const astgen = gz.astgen;
+     const tree = astgen.tree;
+ 
++    if (gz.is_typeof) {
++        if (astgen.typeof_return_ctx) |trc| {
++            if (tree.nodeData(node).opt_node.unwrap()) |operand_node| {
++                if (tree.nodeTag(operand_node) != .error_value) {
++                    if (trc.val_block) |vb| {
++                        const operand = try reachableExpr(gz, scope, .{ .rl = .none }, operand_node, node);
++                        _ = try gz.addBreakWithSrcNode(.@"break", vb, operand, node);
++                        return Zir.Inst.Ref.unreachable_value;
++                    }
++                }
++            }
++            _ = try gz.addAsIndex(.{
++                .tag = .@"unreachable",
++                .data = .{ .@"unreachable" = .{
++                    .src_node = gz.nodeIndexToRelative(node),
++                } },
++            });
++            return Zir.Inst.Ref.unreachable_value;
++        }
++    }
++
+     if (astgen.fn_block == null) {
+         return astgen.failNode(node, "'return' outside function scope", .{});
+     }
+@@ -8288,6 +9464,14 @@ fn localVarRef(
+         },
+         .gen_zir => |gen_zir| continue :find_scope gen_zir.parent.unwrap(),
+         .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
++        .lambda_capture => |lc| {
++            if (!gz.is_comptime) {
++                if (try resolveLambdaCapture(gz, lc, ri, ident, ident_token, name_str_index)) |captured| {
++                    return captured;
++                }
++            }
++            continue :find_scope lc.parent.unwrap();
++        },
+         .namespace => |ns| {
+             if (ns.decls.get(name_str_index)) |i| {
+                 if (found_already) |f| {
+@@ -10024,6 +11208,10 @@ fn callExpr(
+ ) InnerError!Zir.Inst.Ref {
+     const astgen = gz.astgen;
+ 
++    if (astgen.tree.nodeTag(call.ast.fn_expr) == .optional_field_access) {
++        return optionalFieldCallExpr(gz, scope, ri, node, call);
++    }
++
+     const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
+     const modifier: std.lang.CallModifier = blk: {
+         if (gz.nosuspend_node != .none) {
+@@ -10322,6 +11510,7 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
+             .asm_simple,
+             .identifier,
+             .field_access,
++            .optional_field_access,
+             .deref,
+             .array_access,
+             .while_simple,
+@@ -10367,6 +11556,7 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
+             .fn_proto_one,
+             .fn_proto,
+             .fn_decl,
++            .fn_arrow,
+             .anyframe_type,
+             .anyframe_literal,
+             .number_literal,
+@@ -11030,6 +12220,27 @@ fn identAsString(astgen: *AstGen, ident_token: Ast.TokenIndex) !Zir.NullTerminat
+     }
+ }
+ 
++fn internSlice(astgen: *AstGen, bytes: []const u8) !Zir.NullTerminatedString {
++    const gpa = astgen.gpa;
++    const string_bytes = &astgen.string_bytes;
++    const str_index: u32 = @intCast(string_bytes.items.len);
++    try string_bytes.appendSlice(gpa, bytes);
++    const key: []const u8 = string_bytes.items[str_index..];
++    const gop = try astgen.string_table.getOrPutContextAdapted(gpa, key, StringIndexAdapter{
++        .bytes = string_bytes,
++    }, StringIndexContext{
++        .bytes = string_bytes,
++    });
++    if (gop.found_existing) {
++        string_bytes.shrinkRetainingCapacity(str_index);
++        return @fromBackingInt(@intCast(gop.key_ptr.*));
++    } else {
++        gop.key_ptr.* = str_index;
++        try string_bytes.append(gpa, 0);
++        return @fromBackingInt(@intCast(str_index));
++    }
++}
++
+ const IndexSlice = struct { index: Zir.NullTerminatedString, len: u32 };
+ 
+ fn strLitAsString(astgen: *AstGen, str_lit_token: Ast.TokenIndex) !IndexSlice {
+@@ -11128,6 +12339,7 @@ const Scope = struct {
+             .local_val => base.cast(LocalVal).?.parent,
+             .local_ptr => base.cast(LocalPtr).?.parent,
+             .defer_normal, .defer_error => base.cast(Defer).?.parent,
++            .lambda_capture => base.cast(LambdaCapture).?.parent,
+             .namespace => base.cast(Namespace).?.parent,
+             .top => null,
+         };
+@@ -11149,6 +12361,7 @@ const Scope = struct {
+         local_ptr: *LocalPtr,
+         defer_normal: *Defer,
+         defer_error: *Defer,
++        lambda_capture: *LambdaCapture,
+         namespace: *Namespace,
+         top: *Top,
+     };
+@@ -11159,6 +12372,7 @@ const Scope = struct {
+         local_ptr,
+         defer_normal,
+         defer_error,
++        lambda_capture,
+         namespace,
+         top,
+     };
+@@ -11262,6 +12476,30 @@ const Scope = struct {
+         }
+     };
+ 
++    const LambdaCaptureSource = union(enum) {
++        local_val: *LocalVal,
++        local_ptr: *LocalPtr,
++        outer_capture: struct {
++            outer_lc: *LambdaCapture,
++            outer_field_name: Zir.NullTerminatedString,
++        },
++    };
++
++    const LambdaCaptureEntry = struct {
++        field_name: Zir.NullTerminatedString,
++        source: LambdaCaptureSource,
++        is_mut_ptr: bool,
++    };
++
++    const LambdaCapture = struct {
++        const base_tag: Tag = .lambda_capture;
++        base: Scope = Scope{ .tag = base_tag },
++        parent: *Scope,
++        env_str: Zir.NullTerminatedString,
++        current_self_ref: Zir.Inst.Ref = .none,
++        captures: std.AutoArrayHashMapUnmanaged(Zir.NullTerminatedString, LambdaCaptureEntry) = .empty,
++    };
++
+     const Top = struct {
+         const base_tag: Scope.Tag = .top;
+         base: Scope = Scope{ .tag = base_tag },
+@@ -11593,7 +12831,7 @@ const GenZir = struct {
+             const tree = astgen.tree;
+             const fn_decl = args.src_node;
+             const block = switch (tree.nodeTag(fn_decl)) {
+-                .fn_decl => tree.nodeData(fn_decl).node_and_node[1],
++                .fn_decl, .fn_arrow => tree.nodeData(fn_decl).node_and_node[1],
+                 .test_decl => tree.nodeData(fn_decl).opt_token_and_node[1],
+                 else => unreachable,
+             };
+@@ -12880,6 +14118,10 @@ fn detectLocalShadowing(
+             outer_scope = true;
+             continue :find_scope gen_zir.parent.unwrap();
+         },
++        .lambda_capture => |lc| {
++            outer_scope = true;
++            continue :find_scope lc.parent.unwrap();
++        },
+         .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
+         .top => break :find_scope,
+     }
+@@ -13172,6 +14414,7 @@ fn scanContainer(
+                 continue :find_scope local_ptr.parent.unwrap();
+             },
+             .namespace => |ns| continue :find_scope ns.parent.unwrap(),
++            .lambda_capture => |lc| continue :find_scope lc.parent.unwrap(),
+             .gen_zir => |gen_zir| continue :find_scope gen_zir.parent.unwrap(),
+             .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
+             .top => break :find_scope,
+diff --git a/lib/std/zig/AstRlAnnotate.zig b/lib/std/zig/AstRlAnnotate.zig
+index 4e010dee5a..496b326542 100644
+--- a/lib/std/zig/AstRlAnnotate.zig
++++ b/lib/std/zig/AstRlAnnotate.zig
+@@ -24,6 +24,13 @@ const assert = std.debug.assert;
+ gpa: Allocator,
+ arena: Allocator,
+ tree: *const Ast,
++current_lambda: ?*LambdaInfo = null,
++lambda_infos: ?*LambdaInfoMap = null,
++captured_vars: ?*CapturedVarSet = null,
++local_vars: std.ArrayListUnmanaged(VarScopeEntry) = .empty,
++local_vars_floor: usize = 0,
++lambda_depth: u32 = 0,
++within_fn: bool = false,
+ 
+ /// Certain nodes are placed in this set under the following conditions:
+ /// * if-else: either branch consumes the result location
+@@ -36,6 +43,19 @@ tree: *const Ast,
+ /// * return: the return expression consumes the result location
+ nodes_need_rl: RlNeededSet = .{},
+ 
++pub const LambdaInfo = packed struct {
++    has_value_return: bool = false,
++    has_error: bool = false,
++};
++pub const LambdaInfoMap = AutoHashMapUnmanaged(Ast.Node.Index, LambdaInfo);
++pub const CapturedVarSet = AutoHashMapUnmanaged(Ast.Node.Index, void);
++
++const VarScopeEntry = struct {
++    name: []const u8,
++    var_node: ?Ast.Node.Index,
++    lambda_depth: u32,
++};
++
+ pub const RlNeededSet = AutoHashMapUnmanaged(Ast.Node.Index, void);
+ 
+ const ResultInfo = packed struct {
+@@ -62,10 +82,22 @@ const Block = struct {
+ };
+ 
+ pub fn annotate(gpa: Allocator, arena: Allocator, tree: Ast) Allocator.Error!RlNeededSet {
++    return annotateExt(gpa, arena, tree, null, null);
++}
++
++pub fn annotateExt(
++    gpa: Allocator,
++    arena: Allocator,
++    tree: Ast,
++    lambda_infos: ?*LambdaInfoMap,
++    captured_vars: ?*CapturedVarSet,
++) Allocator.Error!RlNeededSet {
+     var astrl: AstRlAnnotate = .{
+         .gpa = gpa,
+         .arena = arena,
+         .tree = &tree,
++        .lambda_infos = lambda_infos,
++        .captured_vars = captured_vars,
+     };
+     defer astrl.deinit(gpa);
+ 
+@@ -84,6 +116,7 @@ pub fn annotate(gpa: Allocator, arena: Allocator, tree: Ast) Allocator.Error!RlN
+ 
+ fn deinit(astrl: *AstRlAnnotate, gpa: Allocator) void {
+     astrl.nodes_need_rl.deinit(gpa);
++    astrl.local_vars.deinit(gpa);
+ }
+ 
+ fn containerDecl(
+@@ -91,6 +124,20 @@ fn containerDecl(
+     block: ?*Block,
+     full: Ast.full.ContainerDecl,
+ ) !void {
++    const prev_lam = astrl.current_lambda;
++    const prev_within_fn = astrl.within_fn;
++    const prev_depth = astrl.lambda_depth;
++    const prev_floor = astrl.local_vars_floor;
++    astrl.current_lambda = null;
++    astrl.within_fn = false;
++    astrl.lambda_depth = 0;
++    astrl.local_vars_floor = astrl.local_vars.items.len;
++    defer {
++        astrl.current_lambda = prev_lam;
++        astrl.within_fn = prev_within_fn;
++        astrl.lambda_depth = prev_depth;
++        astrl.local_vars_floor = prev_floor;
++    }
+     const tree = astrl.tree;
+     switch (tree.tokenTag(full.ast.main_token)) {
+         .keyword_struct => {
+@@ -162,6 +209,19 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+             return false;
+         },
+         .test_decl => {
++            const prev_within_fn = astrl.within_fn;
++            const prev_depth = astrl.lambda_depth;
++            const prev_floor = astrl.local_vars_floor;
++            const vars_top = astrl.local_vars.items.len;
++            astrl.within_fn = true;
++            astrl.lambda_depth = 0;
++            astrl.local_vars_floor = vars_top;
++            defer {
++                astrl.within_fn = prev_within_fn;
++                astrl.lambda_depth = prev_depth;
++                astrl.local_vars_floor = prev_floor;
++                astrl.local_vars.shrinkRetainingCapacity(vars_top);
++            }
+             _ = try astrl.expr(tree.nodeData(node).opt_token_and_node[1], block, ResultInfo.none);
+             return false;
+         },
+@@ -175,26 +235,34 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+                 _ = try astrl.expr(type_node, block, ResultInfo.type_only);
+                 break :init_ri ResultInfo.typed_ptr;
+             } else ResultInfo.inferred_ptr;
+-            const init_node = full.ast.init_node.unwrap() orelse {
+-                // No init node, so we're done.
+-                return false;
+-            };
+-            switch (tree.tokenTag(full.ast.mut_token)) {
+-                .keyword_const => {
+-                    const init_consumes_rl = try astrl.expr(init_node, block, init_ri);
+-                    if (init_consumes_rl) {
+-                        try astrl.nodes_need_rl.putNoClobber(astrl.gpa, node, {});
+-                    }
+-                    return false;
+-                },
+-                .keyword_var => {
+-                    // We'll create an alloc either way, so don't care if the
+-                    // result pointer is consumed.
+-                    _ = try astrl.expr(init_node, block, init_ri);
+-                    return false;
+-                },
+-                else => unreachable,
++            if (full.ast.init_node.unwrap()) |init_node| {
++                switch (tree.tokenTag(full.ast.mut_token)) {
++                    .keyword_const => {
++                        const init_consumes_rl = try astrl.expr(init_node, block, init_ri);
++                        if (init_consumes_rl) {
++                            try astrl.nodes_need_rl.putNoClobber(astrl.gpa, node, {});
++                        }
++                    },
++                    .keyword_var => {
++                        // We'll create an alloc either way, so don't care if the
++                        // result pointer is consumed.
++                        _ = try astrl.expr(init_node, block, init_ri);
++                    },
++                    else => unreachable,
++                }
++            }
++            if (astrl.within_fn and tree.nodeTag(node) != .global_var_decl) {
++                const name_tok = full.ast.mut_token + 1;
++                if (tree.tokenTag(name_tok) == .identifier) {
++                    const name = try astrl.identString(name_tok);
++                    try astrl.local_vars.append(astrl.gpa, .{
++                        .name = name,
++                        .var_node = if (tree.tokenTag(full.ast.mut_token) == .keyword_var) node else null,
++                        .lambda_depth = astrl.lambda_depth,
++                    });
++                }
+             }
++            return false;
+         },
+         .assign_destructure => {
+             const full = tree.assignDestructure(node);
+@@ -292,8 +360,29 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+             return false;
+         },
+ 
++        .identifier => {
++            if (astrl.lambda_depth > 0) {
++                const name = try astrl.identString(tree.nodeMainToken(node));
++                var i = astrl.local_vars.items.len;
++                while (i > astrl.local_vars_floor) {
++                    i -= 1;
++                    const entry = astrl.local_vars.items[i];
++                    if (std.mem.eql(u8, entry.name, name)) {
++                        if (entry.var_node) |vn| {
++                            if (astrl.lambda_depth > entry.lambda_depth) {
++                                if (astrl.captured_vars) |cv| {
++                                    try cv.put(astrl.arena, vn, {});
++                                }
++                            }
++                        }
++                        break;
++                    }
++                }
++            }
++            return false;
++        },
++
+         // These nodes are leaves and never consume a result location.
+-        .identifier,
+         .string_literal,
+         .multiline_string_literal,
+         .number_literal,
+@@ -334,6 +423,13 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+ 
+         .@"return" => {
+             if (tree.nodeData(node).opt_node.unwrap()) |lhs| {
++                if (astrl.current_lambda) |li| {
++                    if (tree.nodeTag(lhs) == .error_value) {
++                        li.has_error = true;
++                    } else {
++                        li.has_value_return = true;
++                    }
++                }
+                 const ret_val_consumes_rl = try astrl.expr(lhs, block, ResultInfo.typed_ptr);
+                 if (ret_val_consumes_rl) {
+                     try astrl.nodes_need_rl.putNoClobber(astrl.gpa, node, {});
+@@ -342,7 +438,9 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+             return false;
+         },
+ 
+-        .field_access => {
++        .field_access,
++        .optional_field_access,
++        => {
+             const lhs, _ = tree.nodeData(node).node_and_token;
+             _ = try astrl.expr(lhs, block, ResultInfo.none);
+             return false;
+@@ -472,9 +570,11 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+             _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.type_only);
+             return false;
+         },
+-        .@"try",
+-        .@"nosuspend",
+-        => return astrl.expr(tree.nodeData(node).node, block, ri),
++        .@"try" => {
++            if (astrl.current_lambda) |li| li.has_error = true;
++            return astrl.expr(tree.nodeData(node).node, block, ri);
++        },
++        .@"nosuspend" => return astrl.expr(tree.nodeData(node).node, block, ri),
+         .grouped_expression,
+         .unwrap_optional,
+         => return astrl.expr(tree.nodeData(node).node_and_token[0], block, ri),
+@@ -718,10 +818,11 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+         .fn_proto_one,
+         .fn_proto,
+         .fn_decl,
++        .fn_arrow,
+         => |tag| {
+             var buf: [1]Ast.Node.Index = undefined;
+             const full = tree.fullFnProto(&buf, node).?;
+-            const body_node = if (tag == .fn_decl) tree.nodeData(node).node_and_node[1].toOptional() else .none;
++            const body_node = if (tag == .fn_decl or tag == .fn_arrow) tree.nodeData(node).node_and_node[1].toOptional() else .none;
+             {
+                 var it = full.iterate(tree);
+                 while (it.next()) |param| {
+@@ -743,10 +844,52 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
+             if (full.ast.callconv_expr.unwrap()) |callconv_expr| {
+                 _ = try astrl.expr(callconv_expr, block, ResultInfo.type_only);
+             }
+-            const return_type = full.ast.return_type.unwrap().?;
+-            _ = try astrl.expr(return_type, block, ResultInfo.type_only);
++            if (full.ast.return_type.unwrap()) |return_type| {
++                _ = try astrl.expr(return_type, block, ResultInfo.type_only);
++            }
+             if (body_node.unwrap()) |body| {
+-                _ = try astrl.expr(body, block, ResultInfo.none);
++                const prev_lam = astrl.current_lambda;
++                const prev_within_fn = astrl.within_fn;
++                const prev_depth = astrl.lambda_depth;
++                const prev_floor = astrl.local_vars_floor;
++                const vars_top = astrl.local_vars.items.len;
++                defer {
++                    astrl.current_lambda = prev_lam;
++                    astrl.within_fn = prev_within_fn;
++                    astrl.lambda_depth = prev_depth;
++                    astrl.local_vars_floor = prev_floor;
++                    astrl.local_vars.shrinkRetainingCapacity(vars_top);
++                }
++                var lam_info: LambdaInfo = .{};
++                astrl.current_lambda = if (tag == .fn_arrow) &lam_info else null;
++                astrl.within_fn = true;
++                if (tag == .fn_decl) {
++                    astrl.lambda_depth = 0;
++                    astrl.local_vars_floor = vars_top;
++                } else {
++                    astrl.lambda_depth = prev_depth + 1;
++                }
++                {
++                    var p_it = full.iterate(tree);
++                    while (p_it.next()) |param| {
++                        if (param.name_token) |name_tok| {
++                            const pname = try astrl.identString(name_tok);
++                            if (!std.mem.eql(u8, pname, "_")) {
++                                try astrl.local_vars.append(astrl.gpa, .{
++                                    .name = pname,
++                                    .var_node = null,
++                                    .lambda_depth = astrl.lambda_depth,
++                                });
++                            }
++                        }
++                    }
++                }
++                _ = try astrl.expr(body, null, ResultInfo.none);
++                if (tag == .fn_arrow and (lam_info.has_value_return or lam_info.has_error)) {
++                    if (astrl.lambda_infos) |map| {
++                        try map.putNoClobber(astrl.arena, node, lam_info);
++                    }
++                }
+             }
+             return false;
+         },
+@@ -768,6 +911,8 @@ fn identString(astrl: *AstRlAnnotate, token: Ast.TokenIndex) ![]const u8 {
+ 
+ fn blockExpr(astrl: *AstRlAnnotate, parent_block: ?*Block, ri: ResultInfo, node: Ast.Node.Index, statements: []const Ast.Node.Index) !bool {
+     const tree = astrl.tree;
++    const vars_top = astrl.local_vars.items.len;
++    defer astrl.local_vars.shrinkRetainingCapacity(vars_top);
+ 
+     const lbrace = tree.nodeMainToken(node);
+     if (tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon })) {
+diff --git a/lib/std/zig/Parse.zig b/lib/std/zig/Parse.zig
+index facb74a006..c432f9bab7 100644
+--- a/lib/std/zig/Parse.zig
++++ b/lib/std/zig/Parse.zig
+@@ -24,6 +24,8 @@ nodes: Ast.NodeList,
+ extra_data: std.ArrayList(u32),
+ scratch: std.ArrayList(Node.Index),
+ recover: bool,
++in_switch_item: bool = false,
++in_fn_ret_ty: bool = false,
+ 
+ fn tokenTag(p: *const Parse, token_index: TokenIndex) Token.Tag {
+     return p.tokens.items(.tag)[token_index];
+@@ -713,26 +715,295 @@ fn expectTopLevelDeclRecoverable(p: *Parse) error{OutOfMemory}!?Node.Index {
+ }
+ 
+ fn parseFnProto(p: *Parse) !?Node.Index {
++    return parseFnProtoExt(p, false, false);
++}
++
++const FnExprKind = enum { fn_proto, lambda_no_ret, lambda_with_ret };
++
++fn classifyFnExpr(p: *const Parse) FnExprKind {
++    if (p.in_fn_ret_ty) return .fn_proto;
++    var tok = p.tok_i;
++    if (p.tokenTag(tok) != .keyword_fn) return .fn_proto;
++    tok += 1;
++    if (p.tokenTag(tok) != .l_paren) return .fn_proto;
++    var depth: u32 = 1;
++    var at_param_start = true;
++    tok += 1;
++    while (tok < p.tokens.len and depth > 0) : (tok += 1) {
++        const tag = p.tokenTag(tok);
++        if (depth == 1 and at_param_start) {
++            at_param_start = false;
++            switch (tag) {
++                .r_paren => {
++                    depth = 0;
++                    continue;
++                },
++                .ellipsis3 => continue,
++                .doc_comment, .keyword_comptime, .keyword_noalias => {
++                    at_param_start = true;
++                    continue;
++                },
++                .identifier => switch (p.tokenTag(tok + 1)) {
++                    .colon, .comma, .r_paren => continue,
++                    else => return .fn_proto,
++                },
++                else => return .fn_proto,
++            }
++        }
++        switch (tag) {
++            .l_paren => depth += 1,
++            .r_paren => depth -= 1,
++            .comma => if (depth == 1) {
++                at_param_start = true;
++            },
++            .eof => return .fn_proto,
++            else => {},
++        }
++    }
++    if (depth != 0) return .fn_proto;
++    while (tok < p.tokens.len) {
++        switch (p.tokenTag(tok)) {
++            .keyword_align,
++            .keyword_addrspace,
++            .keyword_linksection,
++            .keyword_callconv,
++            => {
++                tok += 1;
++                if (p.tokenTag(tok) != .l_paren) return .fn_proto;
++                var mod_depth: u32 = 1;
++                tok += 1;
++                while (tok < p.tokens.len and mod_depth > 0) : (tok += 1) {
++                    switch (p.tokenTag(tok)) {
++                        .l_paren => mod_depth += 1,
++                        .r_paren => mod_depth -= 1,
++                        .eof => return .fn_proto,
++                        else => {},
++                    }
++                }
++                if (mod_depth != 0) return .fn_proto;
++            },
++            else => break,
++        }
++    }
++    if (p.tokenTag(tok) == .equal_angle_bracket_right or p.tokenTag(tok) == .l_brace) {
++        return .lambda_no_ret;
++    }
++    // Scan past return TypeExpr to check whether a lambda body (`{ ... }` or `=> ...`) follows.
++    var expect_container_brace = false;
++    var if_depth: u32 = 0;
++    while (tok < p.tokens.len) {
++        switch (p.tokenTag(tok)) {
++            .l_paren, .l_bracket => {
++                var bdepth: u32 = 1;
++                tok += 1;
++                while (tok < p.tokens.len and bdepth > 0) : (tok += 1) {
++                    switch (p.tokenTag(tok)) {
++                        .l_paren, .l_bracket, .l_brace => bdepth += 1,
++                        .r_paren, .r_bracket, .r_brace => bdepth -= 1,
++                        .eof => return .fn_proto,
++                        else => {},
++                    }
++                }
++                if (bdepth != 0) return .fn_proto;
++            },
++            .keyword_struct,
++            .keyword_union,
++            .keyword_enum,
++            .keyword_opaque,
++            .keyword_error,
++            .keyword_switch,
++            => {
++                expect_container_brace = true;
++                tok += 1;
++            },
++            .keyword_extern, .keyword_packed => {
++                tok += 1;
++            },
++            .keyword_if => {
++                if_depth += 1;
++                expect_container_brace = false;
++                tok += 1;
++            },
++            .keyword_else => {
++                if (if_depth == 0) return .fn_proto;
++                if_depth -= 1;
++                expect_container_brace = false;
++                tok += 1;
++            },
++            .l_brace => {
++                if (expect_container_brace) {
++                    var cdepth: u32 = 1;
++                    tok += 1;
++                    while (tok < p.tokens.len and cdepth > 0) : (tok += 1) {
++                        switch (p.tokenTag(tok)) {
++                            .l_brace => cdepth += 1,
++                            .r_brace => cdepth -= 1,
++                            .eof => return .fn_proto,
++                            else => {},
++                        }
++                    }
++                    if (cdepth != 0) return .fn_proto;
++                    expect_container_brace = false;
++                } else {
++                    return .lambda_with_ret;
++                }
++            },
++            .equal_angle_bracket_right => {
++                return if (p.in_switch_item) .fn_proto else .lambda_with_ret;
++            },
++            .semicolon,
++            .comma,
++            .r_paren,
++            .r_bracket,
++            .r_brace,
++            .equal,
++            .equal_equal,
++            .bang_equal,
++            .keyword_orelse,
++            .keyword_catch,
++            .keyword_and,
++            .keyword_or,
++            .eof,
++            => return .fn_proto,
++            else => {
++                expect_container_brace = false;
++                tok += 1;
++            },
++        }
++    }
++    return .fn_proto;
++}
++
++fn isParenArrowLambda(p: *const Parse) bool {
++    if (p.in_switch_item) return false;
++    var tok = p.tok_i;
++    if (p.tokenTag(tok) != .l_paren) return false;
++    const inner = tok + 1;
++    switch (p.tokenTag(inner)) {
++        .r_paren, .keyword_comptime, .keyword_noalias, .doc_comment => {},
++        .identifier => switch (p.tokenTag(inner + 1)) {
++            .r_paren, .comma, .colon => {},
++            else => return false,
++        },
++        else => return false,
++    }
++    var depth: u32 = 1;
++    tok = inner;
++    while (tok < p.tokens.len and depth > 0) : (tok += 1) {
++        switch (p.tokenTag(tok)) {
++            .l_paren => depth += 1,
++            .r_paren => depth -= 1,
++            .eof => return false,
++            else => {},
++        }
++    }
++    if (depth != 0) return false;
++    return p.tokenTag(tok) == .equal_angle_bracket_right;
++}
++
++fn parseParenArrowLambda(p: *Parse) !Node.Index {
++    const fn_arrow_index = try p.reserveNode(.fn_arrow);
++    errdefer p.unreserveNode(fn_arrow_index);
++
++    const proto_index = try p.reserveNode(.fn_proto);
++    errdefer p.unreserveNode(proto_index);
++
++    const lparen_tok = p.tok_i;
++    const params = try p.parseParamDeclListExt(true);
++    const fn_proto = switch (params) {
++        .zero_or_one => |param| p.setNode(proto_index, .{
++            .tag = .fn_proto_simple,
++            .main_token = lparen_tok,
++            .data = .{ .opt_node_and_opt_node = .{
++                param,
++                .none,
++            } },
++        }),
++        .multi => |span| p.setNode(proto_index, .{
++            .tag = .fn_proto_multi,
++            .main_token = lparen_tok,
++            .data = .{ .extra_and_opt_node = .{
++                try p.addExtra(Node.SubRange{
++                    .start = span.start,
++                    .end = span.end,
++                }),
++                .none,
++            } },
++        }),
++    };
++
++    _ = try p.expectToken(.equal_angle_bracket_right);
++    const body = if (p.tokenTag(p.tok_i) == .l_brace)
++        (try p.parseBlock()).?
++    else
++        try p.expectExpr();
++    return p.setNode(fn_arrow_index, .{
++        .tag = .fn_arrow,
++        .main_token = lparen_tok,
++        .data = .{ .node_and_node = .{
++            fn_proto,
++            body,
++        } },
++    });
++}
++
++fn parseBareIdentArrowLambda(p: *Parse) !Node.Index {
++    const fn_arrow_index = try p.reserveNode(.fn_arrow);
++    errdefer p.unreserveNode(fn_arrow_index);
++
++    const ident_tok = p.nextToken();
++    const fn_proto = try p.addNode(.{
++        .tag = .fn_proto_simple,
++        .main_token = ident_tok,
++        .data = .{ .opt_node_and_opt_node = .{
++            .none,
++            .none,
++        } },
++    });
++
++    _ = try p.expectToken(.equal_angle_bracket_right);
++    const body = if (p.tokenTag(p.tok_i) == .l_brace)
++        (try p.parseBlock()).?
++    else
++        try p.expectExpr();
++    return p.setNode(fn_arrow_index, .{
++        .tag = .fn_arrow,
++        .main_token = ident_tok,
++        .data = .{ .node_and_node = .{
++            fn_proto,
++            body,
++        } },
++    });
++}
++
++fn parseFnProtoExt(p: *Parse, allow_untyped: bool, no_ret: bool) !?Node.Index {
+     const fn_token = p.eatToken(.keyword_fn) orelse return null;
+ 
+     // We want the fn proto node to be before its children in the array.
+     const fn_proto_index = try p.reserveNode(.fn_proto);
+     errdefer p.unreserveNode(fn_proto_index);
+ 
+-    _ = p.eatToken(.identifier);
+-    const params = try p.parseParamDeclList();
++    if (!allow_untyped) {
++        _ = p.eatToken(.identifier);
++    }
++    const params = try p.parseParamDeclListExt(allow_untyped);
+     const align_expr = try p.parseByteAlign();
+     const addrspace_expr = try p.parseAddrSpace();
+     const section_expr = try p.parseLinkSection();
+     const callconv_expr = try p.parseCallconv();
+-    _ = p.eatToken(.bang);
+-
+-    const return_type_expr = try p.parseTypeExpr();
+-    if (return_type_expr == null) {
+-        // most likely the user forgot to specify the return type.
+-        // Mark return type as invalid and try to continue.
+-        try p.warn(.expected_return_type);
+-    }
++    const return_type_expr = if (no_ret) null else rt: {
++        _ = p.eatToken(.bang);
++        const prev_in_fn_ret_ty = p.in_fn_ret_ty;
++        p.in_fn_ret_ty = true;
++        defer p.in_fn_ret_ty = prev_in_fn_ret_ty;
++        const rt = try p.parseTypeExpr();
++        if (rt == null) {
++            // most likely the user forgot to specify the return type.
++            // Mark return type as invalid and try to continue.
++            try p.warn(.expected_return_type);
++        }
++        break :rt rt;
++    };
+ 
+     if (align_expr == null and section_expr == null and callconv_expr == null and addrspace_expr == null) {
+         switch (params) {
+@@ -1945,6 +2216,14 @@ fn parsePrimaryExpr(p: *Parse) !?Node.Index {
+ 
+ fn parseBlock(p: *Parse) !?Node.Index {
+     const lbrace = p.eatToken(.l_brace) orelse return null;
++    const prev_switch_item = p.in_switch_item;
++    const prev_fn_ret_ty = p.in_fn_ret_ty;
++    p.in_switch_item = false;
++    p.in_fn_ret_ty = false;
++    defer {
++        p.in_switch_item = prev_switch_item;
++        p.in_fn_ret_ty = prev_fn_ret_ty;
++    }
+     const scratch_top = p.scratch.items.len;
+     defer p.scratch.shrinkRetainingCapacity(scratch_top);
+     while (true) {
+@@ -2079,7 +2358,34 @@ fn expectWhileExpr(p: *Parse) !Node.Index {
+ 
+ fn parseCurlySuffixExpr(p: *Parse) !?Node.Index {
+     const lhs = try p.parseTypeExpr() orelse return null;
++    if (p.tokenTag(p.tok_i) == .l_brace) {
++        switch (p.nodeTag(lhs)) {
++            .fn_proto, .fn_proto_multi, .fn_proto_one, .fn_proto_simple => {
++                const fn_arrow_index = try p.reserveNode(.fn_arrow);
++                errdefer p.unreserveNode(fn_arrow_index);
++
++                const body = (try p.parseBlock()).?;
++                return p.setNode(fn_arrow_index, .{
++                    .tag = .fn_arrow,
++                    .main_token = p.nodeMainToken(lhs),
++                    .data = .{ .node_and_node = .{
++                        lhs,
++                        body,
++                    } },
++                });
++            },
++            else => {},
++        }
++    }
+     const lbrace = p.eatToken(.l_brace) orelse return lhs;
++    const prev_switch_item = p.in_switch_item;
++    const prev_fn_ret_ty = p.in_fn_ret_ty;
++    p.in_switch_item = false;
++    p.in_fn_ret_ty = false;
++    defer {
++        p.in_switch_item = prev_switch_item;
++        p.in_fn_ret_ty = prev_fn_ret_ty;
++    }
+ 
+     // If there are 0 or 1 items, we can use ArrayInitOne/StructInitOne;
+     // otherwise we use the full ArrayInit/StructInit.
+@@ -2226,7 +2532,30 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
+         },
+ 
+         .builtin => return try p.expectBuiltinCall(),
+-        .keyword_fn => return (try p.parseFnProto()).?,
++        .keyword_fn => switch (p.classifyFnExpr()) {
++            .fn_proto => return (try p.parseFnProto()).?,
++            .lambda_no_ret, .lambda_with_ret => |kind| {
++                const fn_arrow_index = try p.reserveNode(.fn_arrow);
++                errdefer p.unreserveNode(fn_arrow_index);
++
++                const fn_proto = (try p.parseFnProtoExt(true, kind == .lambda_no_ret)).?;
++                const body = if (p.eatToken(.equal_angle_bracket_right) != null)
++                    if (p.tokenTag(p.tok_i) == .l_brace)
++                        (try p.parseBlock()).?
++                    else
++                        try p.expectExpr()
++                else
++                    (try p.parseBlock()).?;
++                return p.setNode(fn_arrow_index, .{
++                    .tag = .fn_arrow,
++                    .main_token = p.nodeMainToken(fn_proto),
++                    .data = .{ .node_and_node = .{
++                        fn_proto,
++                        body,
++                    } },
++                });
++            },
++        },
+         .keyword_if => return try p.expectIf(expectTypeExpr),
+         .keyword_switch => return try p.expectSwitchExpr(false),
+ 
+@@ -2288,17 +2617,27 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
+                     p.tok_i += 2;
+                     return (try p.parseBlock()).?;
+                 },
+-                else => return try p.addNode(.{
++                else => {
++                    if (!p.in_switch_item and p.tokenTag(p.tok_i + 1) == .equal_angle_bracket_right) {
++                        return try p.parseBareIdentArrowLambda();
++                    }
++                    return try p.addNode(.{
++                        .tag = .identifier,
++                        .main_token = p.nextToken(),
++                        .data = undefined,
++                    });
++                },
++            },
++            else => {
++                if (!p.in_switch_item and p.tokenTag(p.tok_i + 1) == .equal_angle_bracket_right) {
++                    return try p.parseBareIdentArrowLambda();
++                }
++                return try p.addNode(.{
+                     .tag = .identifier,
+                     .main_token = p.nextToken(),
+                     .data = undefined,
+-                }),
++                });
+             },
+-            else => return try p.addNode(.{
+-                .tag = .identifier,
+-                .main_token = p.nextToken(),
+-                .data = undefined,
+-            }),
+         },
+         .keyword_inline => {
+             p.tok_i += 1;
+@@ -2322,6 +2661,14 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
+             .l_brace => {
+                 const lbrace = p.tok_i + 1;
+                 p.tok_i = lbrace + 1;
++                const prev_switch_item = p.in_switch_item;
++                const prev_fn_ret_ty = p.in_fn_ret_ty;
++                p.in_switch_item = false;
++                p.in_fn_ret_ty = false;
++                defer {
++                    p.in_switch_item = prev_switch_item;
++                    p.in_fn_ret_ty = prev_fn_ret_ty;
++                }
+ 
+                 // If there are 0, 1, or 2 items, we can use ArrayInitDotTwo/StructInitDotTwo;
+                 // otherwise we use the full ArrayInitDot/StructInitDot.
+@@ -2446,14 +2793,29 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
+                 });
+             },
+         },
+-        .l_paren => return try p.addNode(.{
+-            .tag = .grouped_expression,
+-            .main_token = p.nextToken(),
+-            .data = .{ .node_and_token = .{
+-                try p.expectExpr(),
+-                try p.expectToken(.r_paren),
+-            } },
+-        }),
++        .l_paren => {
++            if (p.isParenArrowLambda()) {
++                return try p.parseParenArrowLambda();
++            }
++            const lparen = p.nextToken();
++            const prev_switch_item = p.in_switch_item;
++            const prev_fn_ret_ty = p.in_fn_ret_ty;
++            p.in_switch_item = false;
++            p.in_fn_ret_ty = false;
++            defer {
++                p.in_switch_item = prev_switch_item;
++                p.in_fn_ret_ty = prev_fn_ret_ty;
++            }
++            const inner_expr = try p.expectExpr();
++            return try p.addNode(.{
++                .tag = .grouped_expression,
++                .main_token = lparen,
++                .data = .{ .node_and_token = .{
++                    inner_expr,
++                    try p.expectToken(.r_paren),
++                } },
++            });
++        },
+         else => return null,
+     }
+ }
+@@ -2712,7 +3074,7 @@ fn parseAddrSpace(p: *Parse) !?Node.Index {
+ /// This function can return null nodes and then still return nodes afterwards,
+ /// such as in the case of anytype and `...`. Caller must look for rparen to find
+ /// out when there are no more param decls left.
+-fn expectParamDecl(p: *Parse) !?Node.Index {
++fn expectParamDecl(p: *Parse, allow_untyped: bool) !?Node.Index {
+     _ = try p.eatDocComments();
+     switch (p.tokenTag(p.tok_i)) {
+         .keyword_noalias, .keyword_comptime => p.tok_i += 1,
+@@ -2722,6 +3084,13 @@ fn expectParamDecl(p: *Parse) !?Node.Index {
+         },
+         else => {},
+     }
++    if (allow_untyped and
++        p.tokenTag(p.tok_i) == .identifier and
++        p.tokenTag(p.tok_i + 1) != .colon)
++    {
++        p.tok_i += 1;
++        return null;
++    }
+     _ = p.eatTokens(&.{ .identifier, .colon });
+     if (p.eatToken(.keyword_anytype)) |_| {
+         return null;
+@@ -2800,6 +3169,10 @@ fn parseSwitchProng(p: *Parse) !?Node.Index {
+ }
+ 
+ fn parseSwitchItem(p: *Parse) !?Node.Index {
++    const prev_switch_item = p.in_switch_item;
++    p.in_switch_item = true;
++    defer p.in_switch_item = prev_switch_item;
++
+     const expr = try p.parseExpr() orelse return null;
+ 
+     if (p.eatToken(.ellipsis3)) |token| {
+@@ -2873,6 +3246,14 @@ fn parseSuffixOp(p: *Parse, lhs: Node.Index) !?Node.Index {
+     switch (p.tokenTag(p.tok_i)) {
+         .l_bracket => {
+             const lbracket = p.nextToken();
++            const prev_switch_item = p.in_switch_item;
++            const prev_fn_ret_ty = p.in_fn_ret_ty;
++            p.in_switch_item = false;
++            p.in_fn_ret_ty = false;
++            defer {
++                p.in_switch_item = prev_switch_item;
++                p.in_fn_ret_ty = prev_fn_ret_ty;
++            }
+             const index_expr = try p.expectExpr();
+ 
+             if (p.eatToken(.ellipsis2)) |_| {
+@@ -2958,8 +3339,29 @@ fn parseSuffixOp(p: *Parse, lhs: Node.Index) !?Node.Index {
+                 return null;
+             },
+         },
++        .question_mark => if (p.tokenTag(p.tok_i + 1) == .period and p.tokenTag(p.tok_i + 2) == .identifier) {
++            const q_tok = p.nextToken();
++            _ = p.nextToken(); // .
++            const ident_tok = p.nextToken();
++            return try p.addNode(.{
++                .tag = .optional_field_access,
++                .main_token = q_tok,
++                .data = .{ .node_and_token = .{
++                    lhs,
++                    ident_tok,
++                } },
++            });
++        } else return null,
+         .l_paren => {
+             const lparen = p.nextToken();
++            const prev_switch_item = p.in_switch_item;
++            const prev_fn_ret_ty = p.in_fn_ret_ty;
++            p.in_switch_item = false;
++            p.in_fn_ret_ty = false;
++            defer {
++                p.in_switch_item = prev_switch_item;
++                p.in_fn_ret_ty = prev_fn_ret_ty;
++            }
+             const scratch_top = p.scratch.items.len;
+             defer p.scratch.shrinkRetainingCapacity(scratch_top);
+             while (true) {
+@@ -3185,6 +3587,10 @@ fn parseSwitchProngList(p: *Parse) !Node.SubRange {
+ }
+ 
+ fn parseParamDeclList(p: *Parse) !SmallSpan {
++    return parseParamDeclListExt(p, false);
++}
++
++fn parseParamDeclListExt(p: *Parse, allow_untyped: bool) !SmallSpan {
+     _ = try p.expectToken(.l_paren);
+     const scratch_top = p.scratch.items.len;
+     defer p.scratch.shrinkRetainingCapacity(scratch_top);
+@@ -3195,7 +3601,7 @@ fn parseParamDeclList(p: *Parse) !SmallSpan {
+             try p.warnMsg(.{ .tag = .varargs_nonfinal, .token = p.tok_i });
+             varargs = .err;
+         }
+-        const opt_param = try p.expectParamDecl();
++        const opt_param = try p.expectParamDecl(allow_untyped);
+         if (opt_param) |param| {
+             try p.scratch.append(p.gpa, param);
+         } else if (p.tokenTag(p.tok_i - 1) == .ellipsis3) {
+@@ -3231,6 +3637,14 @@ fn expectBuiltinCall(p: *Parse) !Node.Index {
+             .data = undefined,
+         });
+     };
++    const prev_switch_item = p.in_switch_item;
++    const prev_fn_ret_ty = p.in_fn_ret_ty;
++    p.in_switch_item = false;
++    p.in_fn_ret_ty = false;
++    defer {
++        p.in_switch_item = prev_switch_item;
++        p.in_fn_ret_ty = prev_fn_ret_ty;
++    }
+     const scratch_top = p.scratch.items.len;
+     defer p.scratch.shrinkRetainingCapacity(scratch_top);
+     while (true) {
+diff --git a/lib/std/zig/Zir.zig b/lib/std/zig/Zir.zig
+index 17874289d8..317a54e9ee 100644
+--- a/lib/std/zig/Zir.zig
++++ b/lib/std/zig/Zir.zig
+@@ -2186,6 +2186,18 @@ pub const Inst = struct {
+         /// For example: Provided with `error{Foo}!?f64`, returns `f64`.
+         /// `operand` is payload index to `UnNode`.
+         float_op_result_ty,
++        /// Promotes a captured runtime `var` stack allocation pointer to the GC heap if enabled.
++        /// `operand` is payload index to `UnNode` (`node` = var decl, `operand` = alloc ptr).
++        /// `small` is unused.
++        promote_captured_var,
++        /// Prepares a `for` loop input operand (resolving container slice hooks or iterator slots).
++        /// `operand` is payload index to `UnNode` (`node` = input expr, `operand` = raw input ref).
++        /// `small` is unused.
++        for_prepare,
++        /// Evaluates the step condition for a `for` loop (`index < len` plus any iterators `.next()`).
++        /// `operand` is payload index to `NodeMultiOp` (`[index, len, non_range_indexables...]`).
++        /// `small` is `operands_len`.
++        for_step,
+ 
+         pub const InstData = struct {
+             opcode: Extended,
+@@ -4436,6 +4448,9 @@ fn findTrackableInner(
+                 .std_lang_value,
+                 .branch_hint,
+                 .inplace_arith_result_ty,
++                .promote_captured_var,
++                .for_prepare,
++                .for_step,
+                 .tuple_decl,
+                 .dbg_empty_stmt,
+                 .astgen_error,
+diff --git a/lib/std/zig/ZonGen.zig b/lib/std/zig/ZonGen.zig
+index 33723d62f6..324c5e9d58 100644
+--- a/lib/std/zig/ZonGen.zig
++++ b/lib/std/zig/ZonGen.zig
+@@ -201,6 +201,7 @@ fn expr(zg: *ZonGen, node: Ast.Node.Index, dest_node: Zoir.Node.Index) Allocator
+         .fn_proto_multi,
+         .fn_proto_one,
+         .fn_proto,
++        .fn_arrow,
+         => try zg.addErrorNode(node, "types are not available in ZON", .{}),
+ 
+         .call_one,
+@@ -238,6 +239,7 @@ fn expr(zg: *ZonGen, node: Ast.Node.Index, dest_node: Zoir.Node.Index) Allocator
+         => try zg.addErrorNode(node, "builtin function calls are not allowed in ZON", .{}),
+ 
+         .field_access => try zg.addErrorNode(node, "field accesses are not allowed in ZON", .{}),
++        .optional_field_access => try zg.addErrorNode(node, "optional field accesses are not allowed in ZON", .{}),
+ 
+         .slice_open,
+         .slice,
+diff --git a/src/Sema.zig b/src/Sema.zig
+index 7991ce342b..667aeb286a 100644
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -139,6 +139,22 @@ quota_request: u32 = 0,
+ /// The `BranchHint` for the current branch of runtime control flow.
+ /// This state is on `Sema` so that `cold` hints can be propagated up through blocks with less special handling.
+ branch_hint: ?std.lang.BranchHint = null,
++/// Tracks whether at least one runtime `dbg_stmt` AIR instruction has been emitted in this `Sema`.
++has_dbg_stmt: bool = false,
++/// Universal `for (...)` iterator slot state keyed by allocated `?Item` slot pointer.
++for_iters: std.AutoHashMapUnmanaged(Air.Inst.Ref, ForIterState) = .empty,
++
++const ForIterState = struct {
++    iter_ptr: Air.Inst.Ref,
++    next_fn: Air.Inst.Ref,
++    opt_item_ty: Type,
++    item_ty: Type,
++};
++
++const ForStepIter = struct {
++    slot_ptr: Air.Inst.Ref,
++    state: ForIterState,
++};
+ 
+ const RuntimeIndex = enum(u32) {
+     zero = 0,
+@@ -1415,6 +1431,9 @@ fn analyzeBodyInner(
+                     .work_group_id      => try sema.zirWorkItem(          block, extended, extended.opcode),
+                     .in_comptime        => try sema.zirInComptime(        block),
+                     .closure_get        => try sema.zirClosureGet(        block, extended),
++                    .promote_captured_var => try sema.zirPromoteCapturedVar(block, extended),
++                    .for_prepare          => try sema.zirForPrepare(        block, extended),
++                    .for_step             => try sema.zirForStep(           block, extended),
+ 
+                     .reify_slice_arg_ty        => try sema.zirReifySliceArgTy(      block, extended),
+                     .reify_enum_value_slice_ty => try sema.zirReifyEnumValueSliceTy(block, extended),
+@@ -4066,6 +4085,7 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
+     var len_val: ?Value = null;
+     var len_idx: u32 = undefined;
+     var any_runtime = false;
++    var any_iter = false;
+ 
+     const runtime_arg_lens = try gpa.alloc(Air.Inst.Ref, arg_pairs.len);
+     defer gpa.free(runtime_arg_lens);
+@@ -4084,6 +4104,10 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
+         const arg_len_uncoerced = if (zir_arg_pair[1] == .none) l: {
+             // This argument is an indexable.
+             const object = sema.resolveInst(zir_arg_pair[0]);
++            if (sema.for_iters.contains(object)) {
++                any_iter = true;
++                continue;
++            }
+             const object_ty = sema.typeOf(object);
+             if (!object_ty.isIndexable(zcu)) {
+                 // Instead of using checkIndexable we customize this error.
+@@ -4148,6 +4172,7 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
+     }
+ 
+     if (len == .none) {
++        if (any_iter) return .void_value;
+         const msg = msg: {
+             const msg = try sema.errMsg(src, "unbounded for loop", .{});
+             errdefer msg.destroy(gpa);
+@@ -4189,6 +4214,316 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
+     return len;
+ }
+ 
++fn allocForMutSlot(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    var_ty: Type,
++) CompileError!Air.Inst.Ref {
++    const pt = sema.pt;
++    const zcu = pt.zcu;
++    try sema.ensureLayoutResolved(var_ty, src, .variable);
++    if (block.isComptime()) {
++        return sema.analyzeComptimeAlloc(block, src, var_ty, .none);
++    }
++    try sema.validateVarType(block, src, var_ty, false);
++    const target = zcu.getTarget();
++    const ptr_type = try pt.ptrType(.{
++        .child = var_ty.toIntern(),
++        .flags = .{ .address_space = target_util.defaultAddressSpace(target, .local) },
++    });
++    return block.addTy(.alloc, ptr_type);
++}
++
++fn isValidContainerMethod1(zcu: *const Zcu, fn_ty: Type, container_ty: Type) bool {
++    const fn_info = zcu.typeToFunc(fn_ty) orelse return false;
++    if (fn_info.is_var_args or fn_info.param_types.len != 1 or fn_info.return_type == .generic_poison_type) return false;
++    const p0_ip = fn_info.param_types.get(&zcu.intern_pool)[0];
++    if (p0_ip == .generic_poison_type or fn_info.paramIsComptime(0)) return false;
++    const p0: Type = .fromInterned(p0_ip);
++    if (p0.eql(container_ty)) return true;
++    return p0.zigTypeTag(zcu) == .pointer and p0.ptrSize(zcu) == .one and p0.childType(zcu).eql(container_ty);
++}
++
++const IterNextInfo = struct {
++    next_fn: Air.Inst.Ref,
++    opt_item_ty: Type,
++    item_ty: Type,
++};
++
++fn findIterNextInfo(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    cand_ty: Type,
++) CompileError!?IterNextInfo {
++    const zcu = sema.pt.zcu;
++    if (cand_ty.zigTypeTag(zcu) != .@"struct" or cand_ty.isTuple(zcu)) return null;
++    const next_fn = try sema.hasPublicFnDecl(block, src, cand_ty, "next") orelse return null;
++    const fn_ty = sema.typeOf(next_fn);
++    if (!isValidContainerMethod1(zcu, fn_ty, cand_ty)) return null;
++    const fn_info = zcu.typeToFunc(fn_ty).?;
++    const opt_ty: Type = .fromInterned(fn_info.return_type);
++    if (opt_ty.zigTypeTag(zcu) != .optional) return null;
++    return .{
++        .next_fn = next_fn,
++        .opt_item_ty = opt_ty,
++        .item_ty = opt_ty.optionalChild(zcu),
++    };
++}
++
++fn callOneArgContainerHook(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    hook_fn: Air.Inst.Ref,
++    raw_val: Air.Inst.Ref,
++    raw_ty: Type,
++    is_ptr: bool,
++) CompileError!Air.Inst.Ref {
++    const zcu = sema.pt.zcu;
++    const fn_info = zcu.typeToFunc(sema.typeOf(hook_fn)).?;
++    const p0: Type = .fromInterned(fn_info.param_types.get(&zcu.intern_pool)[0]);
++    const arg = if (p0.zigTypeTag(zcu) == .pointer and !is_ptr) blk: {
++        const tmp_ptr = try sema.allocForMutSlot(block, src, raw_ty);
++        try sema.storePtr(block, src, tmp_ptr, raw_val);
++        break :blk tmp_ptr;
++    } else if (p0.zigTypeTag(zcu) != .pointer and is_ptr)
++        try sema.analyzeLoad(block, src, raw_val, src)
++    else
++        raw_val;
++    return sema.analyzeCall(
++        block,
++        hook_fn,
++        sema.typeOf(hook_fn),
++        src,
++        src,
++        .auto,
++        false,
++        .{ .resolved = .{ .src = src, .args = &.{arg} } },
++        null,
++        .call,
++    );
++}
++
++fn zirForPrepare(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
++    const pt = sema.pt;
++    const zcu = pt.zcu;
++    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
++    const src = block.nodeOffset(extra.node);
++    const raw_val = sema.resolveInst(extra.operand);
++    const raw_ty = sema.typeOf(raw_val);
++
++    if (raw_ty.isIndexable(zcu)) return raw_val;
++
++    const is_ptr = raw_ty.zigTypeTag(zcu) == .pointer and raw_ty.ptrSize(zcu) == .one;
++    const is_mut_ptr = is_ptr and !raw_ty.isConstPtr(zcu);
++    const container_ty = if (is_ptr) raw_ty.childType(zcu) else raw_ty;
++
++    if (container_ty.zigTypeTag(zcu) == .@"struct" and !container_ty.isTuple(zcu)) {
++        if (is_mut_ptr) {
++            if (try sema.hasPublicFnDecl(block, src, container_ty, "__zhigh_for_slice_mut")) |slice_mut_fn| {
++                const slice_mut_ty = sema.typeOf(slice_mut_fn);
++                if (isValidContainerMethod1(zcu, slice_mut_ty, container_ty)) {
++                    const ret_ty: Type = .fromInterned(zcu.typeToFunc(slice_mut_ty).?.return_type);
++                    if (ret_ty.isIndexable(zcu)) {
++                        return sema.callOneArgContainerHook(block, src, slice_mut_fn, raw_val, raw_ty, true);
++                    }
++                }
++            }
++        }
++        if (try sema.hasPublicFnDecl(block, src, container_ty, "__zhigh_for_slice")) |slice_fn| {
++            const slice_ty = sema.typeOf(slice_fn);
++            if (isValidContainerMethod1(zcu, slice_ty, container_ty)) {
++                const ret_ty: Type = .fromInterned(zcu.typeToFunc(slice_ty).?.return_type);
++                if (ret_ty.isIndexable(zcu)) {
++                    return sema.callOneArgContainerHook(block, src, slice_fn, raw_val, raw_ty, is_ptr);
++                }
++            }
++        }
++        if (!is_ptr or is_mut_ptr) {
++            if (try sema.findIterNextInfo(block, src, container_ty)) |info| {
++                const iter_ptr = if (is_mut_ptr) raw_val else blk: {
++                    const p = try sema.allocForMutSlot(block, src, container_ty);
++                    try sema.storePtr(block, src, p, raw_val);
++                    break :blk p;
++                };
++                const slot_ptr = try sema.allocForMutSlot(block, src, info.opt_item_ty);
++                const null_opt = Air.internedToRef(try pt.intern(.{ .opt = .{
++                    .ty = info.opt_item_ty.toIntern(),
++                    .val = .none,
++                } }));
++                try sema.storePtr(block, src, slot_ptr, null_opt);
++                try sema.for_iters.put(sema.arena, slot_ptr, .{
++                    .iter_ptr = iter_ptr,
++                    .next_fn = info.next_fn,
++                    .opt_item_ty = info.opt_item_ty,
++                    .item_ty = info.item_ty,
++                });
++                return slot_ptr;
++            }
++        }
++        const opt_iter_fn = try sema.hasPublicFnDecl(block, src, container_ty, "__zhigh_for_iter") orelse
++            try sema.hasPublicFnDecl(block, src, container_ty, "iterator");
++        if (opt_iter_fn) |iter_fn| {
++            const iter_fn_ty = sema.typeOf(iter_fn);
++            if (isValidContainerMethod1(zcu, iter_fn_ty, container_ty)) {
++                const iter_ty: Type = .fromInterned(zcu.typeToFunc(iter_fn_ty).?.return_type);
++                if (try sema.findIterNextInfo(block, src, iter_ty)) |info| {
++                    const iter_val = try sema.callOneArgContainerHook(block, src, iter_fn, raw_val, raw_ty, is_ptr);
++                    const iter_ptr = try sema.allocForMutSlot(block, src, iter_ty);
++                    try sema.storePtr(block, src, iter_ptr, iter_val);
++                    const slot_ptr = try sema.allocForMutSlot(block, src, info.opt_item_ty);
++                    const null_opt = Air.internedToRef(try pt.intern(.{ .opt = .{
++                        .ty = info.opt_item_ty.toIntern(),
++                        .val = .none,
++                    } }));
++                    try sema.storePtr(block, src, slot_ptr, null_opt);
++                    try sema.for_iters.put(sema.arena, slot_ptr, .{
++                        .iter_ptr = iter_ptr,
++                        .next_fn = info.next_fn,
++                        .opt_item_ty = info.opt_item_ty,
++                        .item_ty = info.item_ty,
++                    });
++                    return slot_ptr;
++                }
++            }
++        }
++    }
++
++    return raw_val;
++}
++
++fn stepOneIter(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    slot_ptr: Air.Inst.Ref,
++    st: ForIterState,
++) CompileError!Air.Inst.Ref {
++    const opt_val = try sema.analyzeCall(
++        block,
++        st.next_fn,
++        sema.typeOf(st.next_fn),
++        src,
++        src,
++        .auto,
++        false,
++        .{ .resolved = .{ .src = src, .args = &.{st.iter_ptr} } },
++        null,
++        .call,
++    );
++    try sema.storePtr(block, src, slot_ptr, opt_val);
++    return sema.analyzeIsNull(block, src, opt_val, true);
++}
++
++fn evalForStepChain(
++    sema: *Sema,
++    parent_block: *Block,
++    src: LazySrcLoc,
++    index_air: Air.Inst.Ref,
++    len_air: Air.Inst.Ref,
++    iters: []const ForStepIter,
++    step_idx: usize,
++) CompileError!Air.Inst.Ref {
++    const zcu = sema.pt.zcu;
++    const gpa = sema.gpa;
++
++    const has_len = len_air != .none and len_air != .void_value;
++    const total_steps = @intFromBool(has_len) + iters.len;
++    const is_last = (step_idx + 1 >= total_steps);
++
++    const cond_raw: Air.Inst.Ref = if (has_len and step_idx == 0)
++        try sema.analyzeCmp(parent_block, src, index_air, len_air, .lt, src, src, false)
++    else blk: {
++        const iter_i = step_idx - @intFromBool(has_len);
++        break :blk try sema.stepOneIter(parent_block, src, iters[iter_i].slot_ptr, iters[iter_i].state);
++    };
++
++    if (is_last) return cond_raw;
++
++    const cond = try sema.coerce(parent_block, .bool, cond_raw, src);
++    if (try sema.resolveDefinedValue(parent_block, src, cond)) |cond_val| {
++        if (!cond_val.toBool()) return .bool_false;
++        return sema.evalForStepChain(parent_block, src, index_air, len_air, iters, step_idx + 1);
++    }
++
++    const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
++    try sema.air_instructions.append(gpa, .{
++        .tag = .block,
++        .data = .{ .ty_pl = .{
++            .ty = .bool,
++            .payload = undefined,
++        } },
++    });
++
++    var child_block = parent_block.makeSubBlock();
++    child_block.runtime_loop = null;
++    child_block.runtime_cond = src;
++    child_block.runtime_index.increment();
++    defer child_block.instructions.deinit(gpa);
++
++    var then_block = child_block.makeSubBlock();
++    defer then_block.instructions.deinit(gpa);
++
++    var else_block = child_block.makeSubBlock();
++    defer else_block.instructions.deinit(gpa);
++
++    _ = try else_block.addBr(block_inst, .bool_false);
++
++    const rest = try sema.evalForStepChain(&then_block, src, index_air, len_air, iters, step_idx + 1);
++    const rest_noret = sema.typeOf(rest).isNoReturn(zcu);
++    if (!rest_noret) {
++        const c = try sema.coerce(&then_block, .bool, rest, src);
++        _ = try then_block.addBr(block_inst, c);
++    }
++
++    return sema.finishCondBr(
++        parent_block,
++        &child_block,
++        &then_block,
++        &else_block,
++        cond,
++        block_inst,
++        .{
++            .true = .none,
++            .false = .none,
++            .then_cov = .poi,
++            .else_cov = .poi,
++        },
++    );
++}
++
++fn zirForStep(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
++    const extra = sema.code.extraData(Zir.Inst.NodeMultiOp, extended.operand);
++    const operands = sema.code.refSlice(extra.end, extended.small);
++    const src = block.nodeOffset(extra.data.src_node);
++
++    const index_air = sema.resolveInst(operands[0]);
++    const len_air = sema.resolveInst(operands[1]);
++
++    var step_iters: std.ArrayListUnmanaged(ForStepIter) = .empty;
++    defer step_iters.deinit(sema.gpa);
++
++    for (operands[2..]) |op_ref| {
++        const resolved = sema.resolveInst(op_ref);
++        if (sema.for_iters.get(resolved)) |st| {
++            try step_iters.append(sema.gpa, .{
++                .slot_ptr = resolved,
++                .state = st,
++            });
++        }
++    }
++
++    if (step_iters.items.len == 0) {
++        return sema.analyzeCmp(block, src, index_air, len_air, .lt, src, src, false);
++    }
++    if (step_iters.items.len == 1 and (len_air == .none or len_air == .void_value)) {
++        return sema.stepOneIter(block, src, step_iters.items[0].slot_ptr, step_iters.items[0].state);
++    }
++    return sema.evalForStepChain(block, src, index_air, len_air, step_iters.items, 0);
++}
++
+ /// Given any single pointer, retrieve a pointer to the payload of any optional
+ /// or error union pointed to, initializing these pointers along the way.
+ /// Given a `*E!?T`, returns a (valid) `*T`.
+@@ -5840,6 +6175,7 @@ fn zirSwitchContinue(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) Com
+ 
+ fn zirDbgStmt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+     if (block.isComptime() or block.ownerModule().strip) return;
++    sema.has_dbg_stmt = true;
+ 
+     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].dbg_stmt;
+ 
+@@ -6212,7 +6548,7 @@ fn zirCall(
+     const ensure_result_used = extra.data.flags.ensure_result_used;
+     const pop_error_return_trace = extra.data.flags.pop_error_return_trace;
+ 
+-    const callee: ResolvedFieldCallee = switch (kind) {
++    var callee: ResolvedFieldCallee = switch (kind) {
+         .direct => .{ .direct = sema.resolveInst(extra.data.callee) },
+         .field => blk: {
+             const object_ptr = sema.resolveInst(extra.data.obj_ptr);
+@@ -6227,6 +6563,26 @@ fn zirCall(
+             break :blk try sema.fieldCallBind(block, callee_src, object_ptr, field_name, field_name_src);
+         },
+     };
++    if (callee == .direct) {
++        const direct_callee = callee.direct;
++        const direct_ty = sema.typeOf(direct_callee);
++        if (direct_ty.zigTypeTag(zcu) != .@"fn") {
++            const is_single_ptr = direct_ty.zigTypeTag(zcu) == .pointer and direct_ty.ptrSize(zcu) == .one;
++            const struct_ty = if (is_single_ptr) direct_ty.childType(zcu) else direct_ty;
++            if (struct_ty.zigTypeTag(zcu) == .@"struct") {
++                const call_name = try zcu.intern_pool.getOrPutString(gpa, io, pt.tid, "call", .no_embedded_nulls);
++                if (struct_ty.getNamespace(zcu).unwrap()) |ns| {
++                    if (try sema.namespaceLookup(block, callee_src, ns, call_name) != null) {
++                        const obj_ptr = if (is_single_ptr)
++                            direct_callee
++                        else
++                            try sema.analyzeRef(block, callee_src, direct_callee, .none);
++                        callee = try sema.fieldCallBind(block, callee_src, obj_ptr, call_name, callee_src);
++                    }
++                }
++            }
++        }
++    }
+     const func: Air.Inst.Ref = switch (callee) {
+         .direct => |func_inst| func_inst,
+         .method => |method| method.func_inst,
+@@ -6923,9 +7279,13 @@ fn analyzeCall(
+         assert(bare_ty.toIntern() != .generic_poison_type);
+ 
+         const full_ty = if (fn_zir_info.inferred_error_set) full: {
+-            try sema.validateErrorUnionPayloadType(block, bare_ty, func_ret_ty_src);
++            const payload_ty = if (bare_ty.zigTypeTag(zcu) == .error_union)
++                bare_ty.errorUnionPayload(zcu)
++            else
++                bare_ty;
++            try sema.validateErrorUnionPayloadType(block, payload_ty, func_ret_ty_src);
+             const set = ip.errorUnionSet(func_ty_info.return_type);
+-            break :full try pt.errorUnionType(.fromInterned(set), bare_ty);
++            break :full try pt.errorUnionType(.fromInterned(set), payload_ty);
+         } else bare_ty;
+ 
+         if (!full_ty.isValidReturnType(zcu)) {
+@@ -6961,6 +7321,13 @@ fn analyzeCall(
+     const is_inline_call = block.isComptime() or inline_requested;
+ 
+     if (!is_inline_call) {
++        if (!sema.has_dbg_stmt and !block.ownerModule().strip) {
++            sema.has_dbg_stmt = true;
++            _ = try block.addInst(.{
++                .tag = .dbg_stmt,
++                .data = .{ .dbg_stmt = .{ .line = 0, .column = 0 } },
++            });
++        }
+         if (func_val == null and !func_is_extern and !block.is_typeof and zcu.getTarget().cpu.arch.isSpirV()) {
+             return sema.fail(block, func_src, "SPIR-V does not support calling function pointers", .{});
+         }
+@@ -7862,6 +8229,23 @@ fn analyzeDeclLiteral(
+             else => break,
+         };
+ 
++        if (isProtocolContainerType(zcu, ty)) {
++            if ((try sema.hasPublicFnDecl(block, src, ty, "__zhigh_can_coerce")) != null) {
++                const is_member = is_mem: {
++                    if (ty.zigTypeTag(zcu) == .@"enum" and ty.enumFieldIndex(name, zcu) != null) break :is_mem true;
++                    if (ty.getNamespace(zcu).unwrap()) |ns| {
++                        if (try sema.lookupInNamespace(block, ns, name)) |lk| {
++                            if (lk.accessible != .private) break :is_mem true;
++                        }
++                    }
++                    break :is_mem false;
++                };
++                if (!is_member) {
++                    break :res Air.internedToRef(try pt.intern(.{ .enum_literal = name }));
++                }
++            }
++        }
++
+         break :res try sema.fieldVal(block, src, Air.internedToRef(ty.toIntern()), name, src);
+     };
+ 
+@@ -8412,12 +8796,18 @@ fn zirFunc(
+         }
+     } else .auto;
+ 
++    const effective_ret_ty = if (inferred_error_set and extra.data.ret_ty.body_len > 1 and
++        ret_ty.toIntern() != .generic_poison_type and ret_ty.zigTypeTag(zcu) == .error_union)
++        ret_ty.errorUnionPayload(zcu)
++    else
++        ret_ty;
++
+     return sema.funcCommon(
+         block,
+         inst_data.src_node,
+         inst,
+         cc,
+-        ret_ty,
++        effective_ret_ty,
+         false,
+         inferred_error_set,
+         has_body,
+@@ -9705,6 +10095,12 @@ fn zirElemVal(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
+     const src = block.nodeOffset(inst_data.src_node);
+     const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+     const array = sema.resolveInst(extra.lhs);
++    if (sema.for_iters.contains(array)) {
++        const slot_child_ty = sema.typeOf(array).childType(sema.pt.zcu);
++        try sema.ensureLayoutResolved(slot_child_ty, src, .ptr_access);
++        const elem_ptr = try sema.analyzeOptionalPayloadPtr(block, src, array, false, false);
++        return sema.analyzeLoad(block, src, elem_ptr, src);
++    }
+     const elem_index = sema.resolveInst(extra.rhs);
+     return sema.elemVal(block, src, array, elem_index, src, false);
+ }
+@@ -9742,6 +10138,11 @@ fn zirElemPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
+     const src = block.nodeOffset(inst_data.src_node);
+     const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+     const array_ptr = sema.resolveInst(extra.lhs);
++    if (sema.for_iters.contains(array_ptr)) {
++        const slot_child_ty = sema.typeOf(array_ptr).childType(sema.pt.zcu);
++        try sema.ensureLayoutResolved(slot_child_ty, src, .ptr_access);
++        return sema.analyzeOptionalPayloadPtr(block, src, array_ptr, false, false);
++    }
+     const elem_index = sema.resolveInst(extra.rhs);
+     const indexable_ty = sema.typeOf(array_ptr);
+     if (indexable_ty.zigTypeTag(zcu) != .pointer) {
+@@ -15287,6 +15688,86 @@ fn analyzePtrArithmetic(
+     });
+ }
+ 
++fn findNavInModule(
++    sema: *Sema,
++    block: *Block,
++    mod: *Module,
++    name: InternPool.NullTerminatedString,
++) CompileError!?InternPool.Nav.Index {
++    const pt = sema.pt;
++    const zcu = pt.zcu;
++    const file_index = (zcu.module_roots.get(mod) orelse return null).unwrap() orelse return null;
++    if (zcu.fileByIndex(file_index).getMode() != .zig) return null;
++    try sema.declareDependency(.{ .source_file = file_index });
++    try pt.ensureFilePopulated(file_index);
++    const mod_ty: Type = .fromInterned(zcu.fileRootType(file_index));
++    const ns = mod_ty.getNamespace(zcu).unwrap() orelse return null;
++    if (try sema.lookupInNamespace(block, ns, name)) |lk| {
++        if (lk.accessible == .public) return lk.nav;
++    }
++    return null;
++}
++
++fn findZhighGcBoxNav(sema: *Sema, block: *Block) CompileError!?InternPool.Nav.Index {
++    const pt = sema.pt;
++    const zcu = pt.zcu;
++    const gpa = sema.gpa;
++    const io = zcu.comp.io;
++    const box_name = try zcu.intern_pool.getOrPutString(gpa, io, pt.tid, "__zhigh_gc_box", .no_embedded_nulls);
++
++    const dep_names = [_][]const u8{ "zhigh", "zig_high", "zigh", "mem" };
++    if (try sema.findNavInModule(block, zcu.main_mod, box_name)) |nav| return nav;
++    for (dep_names) |dep| {
++        if (zcu.main_mod.deps.get(dep)) |mod| {
++            if (try sema.findNavInModule(block, mod, box_name)) |nav| return nav;
++        }
++    }
++    for (dep_names) |dep| {
++        if (zcu.root_mod.deps.get(dep)) |mod| {
++            if (try sema.findNavInModule(block, mod, box_name)) |nav| return nav;
++        }
++    }
++    for (zcu.module_roots.keys()) |mod| {
++        if (mod == zcu.std_mod or mod == zcu.main_mod) continue;
++        if (try sema.findNavInModule(block, mod, box_name)) |nav| return nav;
++    }
++    return null;
++}
++
++fn zirPromoteCapturedVar(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
++    const zcu = sema.pt.zcu;
++    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
++    const src = block.nodeOffset(extra.node);
++    const stack_ptr = sema.resolveInst(extra.operand);
++
++    if (block.isComptime()) return stack_ptr;
++
++    const ptr_ty = sema.typeOf(stack_ptr);
++    const child_ty = ptr_ty.childType(zcu);
++    if (!child_ty.hasRuntimeBits(zcu) or child_ty.comptimeOnly(zcu)) return stack_ptr;
++
++    if (try sema.findZhighGcBoxNav(block)) |nav| {
++        const box_fn = try sema.analyzeNavVal(block, src, nav);
++        const box_fn_ty = sema.typeOf(box_fn);
++        if (box_fn_ty.zigTypeTag(zcu) == .@"fn") {
++            const init_val = try sema.analyzeLoad(block, src, stack_ptr, src);
++            return sema.analyzeCall(
++                block,
++                box_fn,
++                box_fn_ty,
++                src,
++                src,
++                .auto,
++                false,
++                .{ .resolved = .{ .src = src, .args = &.{init_val} } },
++                null,
++                .call,
++            );
++        }
++    }
++    return stack_ptr;
++}
++
+ fn zirLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
+     const src = block.nodeOffset(inst_data.src_node);
+@@ -15735,9 +16216,28 @@ fn analyzeCmp(
+         const casted_rhs = try sema.analyzeErrUnionCode(block, rhs_src, rhs);
+         return sema.cmpSelf(block, src, lhs, casted_rhs, op, lhs_src, rhs_src);
+     }
++    if (is_equality_cmp) {
++        var ul_ty = lhs_ty;
++        while (ul_ty.zigTypeTag(zcu) == .optional) ul_ty = ul_ty.optionalChild(zcu);
++        var ur_ty = rhs_ty;
++        while (ur_ty.zigTypeTag(zcu) == .optional) ur_ty = ur_ty.optionalChild(zcu);
++        const is_cross_protocol_eql = !ul_ty.eql(ur_ty) and
++            (try sema.canEqlViaProtocol(block, src, ul_ty, ur_ty) or
++                try sema.canEqlViaProtocol(block, src, ur_ty, ul_ty));
++        const is_sentinel_byte_str_pair =
++            sema.isByteSliceOrNullTermPtr(ul_ty) and sema.isByteSliceOrNullTermPtr(ur_ty);
++        if (is_cross_protocol_eql or is_sentinel_byte_str_pair) {
++            return sema.analyzeValueEql(block, src, lhs, rhs, op);
++        }
++    }
+     const instructions = &[_]Air.Inst.Ref{ lhs, rhs };
+     const resolved_type = try sema.resolvePeerTypes(block, src, instructions, .{ .override = &[_]?LazySrcLoc{ lhs_src, rhs_src } });
+     if (!resolved_type.isSelfComparable(zcu, is_equality_cmp)) {
++        if (is_equality_cmp and try sema.isValueComparableType(block, src, resolved_type)) {
++            const casted_lhs = try sema.coerce(block, resolved_type, lhs, lhs_src);
++            const casted_rhs = try sema.coerce(block, resolved_type, rhs, rhs_src);
++            return sema.analyzeValueEql(block, src, casted_lhs, casted_rhs, op);
++        }
+         return sema.fail(block, src, "operator {s} not allowed for type '{f}'", .{
+             compareOperatorName(op), resolved_type.fmt(zcu),
+         });
+@@ -15747,6 +16247,231 @@ fn analyzeCmp(
+     return sema.cmpSelf(block, src, casted_lhs, casted_rhs, op, lhs_src, rhs_src);
+ }
+ 
++fn isByteSliceOrNullTermPtr(sema: *Sema, ty: Type) bool {
++    const zcu = sema.pt.zcu;
++    if (ty.zigTypeTag(zcu) != .pointer) return false;
++    if (ty.isSlice(zcu)) return ty.childType(zcu).toIntern() == .u8_type;
++    if (ty.ptrSize(zcu) == .one) {
++        const child = ty.childType(zcu);
++        if (child.zigTypeTag(zcu) == .array and child.childType(zcu).toIntern() == .u8_type) {
++            return child.sentinel(zcu) != null;
++        }
++    }
++    return false;
++}
++
++fn isProtocolContainerType(zcu: *const Zcu, ty: Type) bool {
++    return switch (ty.zigTypeTag(zcu)) {
++        .@"struct" => !ty.isTuple(zcu),
++        .@"enum", .@"union" => true,
++        else => false,
++    };
++}
++
++fn isComptimeImmutableValue(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    ty: Type,
++    opt_val: ?Value,
++) CompileError!bool {
++    const zcu = sema.pt.zcu;
++    const val = opt_val orelse return false;
++    if (val.isUndef(zcu) or val.canMutateComptimeVarState(zcu)) return false;
++    if (ty.zigTypeTag(zcu) == .pointer) {
++        if (ty.isSlice(zcu) or (ty.ptrSize(zcu) == .one and ty.childType(zcu).zigTypeTag(zcu) == .array)) {
++            return (try sema.maybeDerefSliceAsArray(block, src, val)) != null;
++        }
++        if (ty.ptrSize(zcu) == .one) {
++            if (!ty.isConstPtr(zcu)) return false;
++            return (try sema.pointerDeref(block, src, val, ty)) != null;
++        }
++        return false;
++    }
++    return true;
++}
++
++fn hasPublicFnDecl(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    container_ty: Type,
++    decl_name: []const u8,
++) CompileError!?Air.Inst.Ref {
++    const pt = sema.pt;
++    const zcu = pt.zcu;
++    const ip = &zcu.intern_pool;
++    const ns = container_ty.getNamespace(zcu).unwrap() orelse return null;
++    const name_ip = try ip.getOrPutString(zcu.comp.gpa, zcu.comp.io, pt.tid, decl_name, .no_embedded_nulls);
++    const lookup = try sema.lookupInNamespace(block, ns, name_ip) orelse return null;
++    if (lookup.accessible != .public) return null;
++    const fn_ref = try sema.analyzeNavVal(block, src, lookup.nav);
++    if (sema.typeOf(fn_ref).zigTypeTag(zcu) != .@"fn") return null;
++    return fn_ref;
++}
++
++fn canEqlViaProtocol(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    container_ty: Type,
++    other_ty: Type,
++) CompileError!bool {
++    const zcu = sema.pt.zcu;
++    if (!isProtocolContainerType(zcu, container_ty)) return false;
++    const eql_fn = try sema.hasPublicFnDecl(block, src, container_ty, "eql") orelse return false;
++    const fn_info = zcu.typeToFunc(sema.typeOf(eql_fn)) orelse return false;
++    if (fn_info.param_types.len != 2) return false;
++    if (try sema.hasPublicFnDecl(block, src, container_ty, "__zhigh_can_eql")) |can_fn| {
++        const res_ref = try sema.analyzeCall(
++            block,
++            can_fn,
++            sema.typeOf(can_fn),
++            src,
++            src,
++            .compile_time,
++            false,
++            .{ .resolved = .{
++                .src = src,
++                .args = &.{Air.internedToRef(other_ty.toIntern())},
++            } },
++            null,
++            .call,
++        );
++        const val = sema.resolveValue(res_ref) orelse return false;
++        if (sema.typeOf(res_ref).toIntern() != .bool_type or val.isUndef(zcu)) return false;
++        return val.toBool();
++    }
++    const p1 = fn_info.param_types.get(&zcu.intern_pool)[1];
++    return p1 != .generic_poison_type and p1 == other_ty.toIntern();
++}
++
++fn canCoerceViaProtocol(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    dest_ty: Type,
++    src_ty: Type,
++    is_comptime_const: bool,
++) CompileError!bool {
++    const zcu = sema.pt.zcu;
++    if (!isProtocolContainerType(zcu, dest_ty)) return false;
++    const can_fn = try sema.hasPublicFnDecl(block, src, dest_ty, "__zhigh_can_coerce") orelse return false;
++    const res_ref = try sema.analyzeCall(
++        block,
++        can_fn,
++        sema.typeOf(can_fn),
++        src,
++        src,
++        .compile_time,
++        false,
++        .{ .resolved = .{
++            .src = src,
++            .args = &.{
++                Air.internedToRef(src_ty.toIntern()),
++                if (is_comptime_const) .bool_true else .bool_false,
++            },
++        } },
++        null,
++        .call,
++    );
++    const val = sema.resolveValue(res_ref) orelse return false;
++    if (sema.typeOf(res_ref).toIntern() != .bool_type or val.isUndef(zcu)) return false;
++    return val.toBool();
++}
++
++fn maybeCoerceViaProtocol(
++    sema: *Sema,
++    block: *Block,
++    dest_ty: Type,
++    inst: Air.Inst.Ref,
++    inst_ty: Type,
++    maybe_inst_val: ?Value,
++    inst_src: LazySrcLoc,
++    opts: CoerceOpts,
++) CoercionError!?Air.Inst.Ref {
++    const pt = sema.pt;
++    const zcu = pt.zcu;
++    if (!isProtocolContainerType(zcu, dest_ty)) return null;
++    if (maybe_inst_val) |v| {
++        if (v.isUndef(zcu)) {
++            if (try sema.canCoerceViaProtocol(block, inst_src, dest_ty, inst_ty, false)) {
++                return .fromValue(try dest_ty.onePossibleValue(pt) orelse try pt.undefValue(dest_ty));
++            }
++            return null;
++        }
++    }
++    const is_ct = try sema.isComptimeImmutableValue(block, inst_src, inst_ty, maybe_inst_val);
++    if (!(try sema.canCoerceViaProtocol(block, inst_src, dest_ty, inst_ty, is_ct))) return null;
++    const opt_hook = if (is_ct)
++        try sema.hasPublicFnDecl(block, inst_src, dest_ty, "__zhigh_from_comptime") orelse
++            try sema.hasPublicFnDecl(block, inst_src, dest_ty, "__zhigh_from_runtime")
++    else
++        try sema.hasPublicFnDecl(block, inst_src, dest_ty, "__zhigh_from_runtime");
++    const hook_fn = opt_hook orelse return null;
++    const converted = try sema.analyzeCall(
++        block,
++        hook_fn,
++        sema.typeOf(hook_fn),
++        inst_src,
++        inst_src,
++        .auto,
++        false,
++        .{ .resolved = .{ .src = inst_src, .args = &.{inst} } },
++        null,
++        .call,
++    );
++    return try sema.coerceExtra(block, dest_ty, converted, inst_src, opts);
++}
++
++fn isValueComparableType(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type) CompileError!bool {
++    const zcu = sema.pt.zcu;
++    var base_ty = ty;
++    while (base_ty.zigTypeTag(zcu) == .optional) base_ty = base_ty.optionalChild(zcu);
++    return switch (base_ty.zigTypeTag(zcu)) {
++        .pointer => base_ty.isSlice(zcu),
++        .@"struct" => base_ty.containerLayout(zcu) != .@"packed",
++        .array => true,
++        .@"union" => base_ty.unionTagType(zcu) != null or (try sema.hasPublicFnDecl(block, src, base_ty, "eql")) != null,
++        else => false,
++    };
++}
++
++fn analyzeValueEql(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    lhs: Air.Inst.Ref,
++    rhs: Air.Inst.Ref,
++    op: std.math.CompareOperator,
++) CompileError!Air.Inst.Ref {
++    const zcu = sema.pt.zcu;
++    if (sema.resolveValue(lhs)) |v| if (v.isUndef(zcu)) return .undef_bool;
++    if (sema.resolveValue(rhs)) |v| if (v.isUndef(zcu)) return .undef_bool;
++
++    const helper_ip = try sema.getStdLangValue(src, .valueEql);
++    const helper_fn = Air.internedToRef(helper_ip);
++    const helper_ty = sema.typeOf(helper_fn);
++    const eq_ref = try sema.analyzeCall(
++        block,
++        helper_fn,
++        helper_ty,
++        src,
++        src,
++        .auto,
++        false,
++        .{ .resolved = .{ .src = src, .args = &.{ lhs, rhs } } },
++        null,
++        .call,
++    );
++    if (op == .eq) return eq_ref;
++    if (sema.resolveValue(eq_ref)) |val| {
++        return if (val.isUndef(zcu)) .undef_bool else if (val.toBool()) .bool_false else .bool_true;
++    }
++    try sema.requireRuntimeBlock(block, src, null);
++    return block.addTyOp(.not, .bool, eq_ref);
++}
++
+ fn compareOperatorName(comp: std.math.CompareOperator) []const u8 {
+     return switch (comp) {
+         .lt => "<",
+@@ -27979,6 +28704,25 @@ const CoerceOpts = struct {
+     } = .{ .func_inst = .none, .param_i = undefined },
+ };
+ 
++fn isCallableStructType(sema: *Sema, block: *Block, ty: Type) CompileError!bool {
++    const pt = sema.pt;
++    const zcu = pt.zcu;
++    const gpa = sema.gpa;
++    const io = zcu.comp.io;
++    const ip = &zcu.intern_pool;
++    if (ty.zigTypeTag(zcu) != .@"struct" or ty.isTuple(zcu)) return false;
++    const ns = ty.getNamespace(zcu).unwrap() orelse return false;
++    const call_name = try ip.getOrPutString(gpa, io, pt.tid, "call", .no_embedded_nulls);
++    if (try sema.lookupInNamespace(block, ns, call_name)) |lk| {
++        if (lk.accessible == .public) return true;
++    }
++    const us_name = try ip.getOrPutString(gpa, io, pt.tid, "_", .no_embedded_nulls);
++    if (try sema.lookupInNamespace(block, ns, us_name)) |lk| {
++        if (lk.accessible == .public) return true;
++    }
++    return false;
++}
++
+ fn coerceExtra(
+     sema: *Sema,
+     block: *Block,
+@@ -28285,90 +29029,124 @@ fn coerceExtra(
+                     },
+                     else => {},
+                 },
+-                // []T to *[n]T
+-                .one => slice_to_array_ptr: {
+-                    if (!inst_ty.isSlice(zcu)) break :slice_to_array_ptr;
+-                    if (!sema.checkPtrAttributes(dest_ty, inst_ty, &in_memory_result)) break :slice_to_array_ptr;
+-                    const array_ty: Type = .fromInterned(dest_info.child);
+-                    if (array_ty.zigTypeTag(zcu) != .array) break :slice_to_array_ptr;
+-                    const inst_val = maybe_inst_val orelse {
+-                        if (!opts.report_err) return error.NotCoercible;
+-                        return sema.fail(
++                // []T to *[n]T, or stateless callable struct to *const fn (...) ...
++                .one => one_blk: {
++                    if (dest_info.flags.is_const and !dest_info.flags.is_volatile and dest_info.sentinel == .none) fn_ptr: {
++                        const fn_ty: Type = .fromInterned(dest_info.child);
++                        if (fn_ty.zigTypeTag(zcu) != .@"fn") break :fn_ptr;
++                        const fn_info = zcu.typeToFunc(fn_ty) orelse break :fn_ptr;
++                        if (fn_info.is_var_args or !fn_ty.fnHasRuntimeBits(zcu)) break :fn_ptr;
++                        if (!(try sema.isCallableStructType(block, inst_ty))) break :fn_ptr;
++                        if (inst_ty.structFieldCount(zcu) != 0) break :fn_ptr;
++
++                        const helper_ip = try sema.getStdLangValue(inst_src, .statelessCallableToFnPtr);
++                        const helper_fn = Air.internedToRef(helper_ip);
++                        const helper_ty = sema.typeOf(helper_fn);
++                        const converted = try sema.analyzeCall(
+                             block,
++                            helper_fn,
++                            helper_ty,
+                             inst_src,
+-                            "coercion from slice to array pointer type '{f}' requires length to be known at compile-time",
+-                            .{dest_ty.fmt(zcu)},
++                            inst_src,
++                            .auto,
++                            false,
++                            .{ .resolved = .{
++                                .src = inst_src,
++                                .args = &.{
++                                    Air.internedToRef(dest_ty.toIntern()),
++                                    Air.internedToRef(inst_ty.toIntern()),
++                                },
++                            } },
++                            null,
++                            .call,
+                         );
+-                    };
++                        return converted;
++                    }
++                    slice_to_array_ptr: {
++                        if (!inst_ty.isSlice(zcu)) break :slice_to_array_ptr;
++                        if (!sema.checkPtrAttributes(dest_ty, inst_ty, &in_memory_result)) break :slice_to_array_ptr;
++                        const array_ty: Type = .fromInterned(dest_info.child);
++                        if (array_ty.zigTypeTag(zcu) != .array) break :slice_to_array_ptr;
++                        const inst_val = maybe_inst_val orelse {
++                            if (!opts.report_err) return error.NotCoercible;
++                            return sema.fail(
++                                block,
++                                inst_src,
++                                "coercion from slice to array pointer type '{f}' requires length to be known at compile-time",
++                                .{dest_ty.fmt(zcu)},
++                            );
++                        };
+ 
+-                    const slice: InternPool.Key.Slice = slice: {
+-                        switch (ip.indexToKey(inst_val.toIntern())) {
+-                            .undef => {},
+-                            .slice => |slice| if (slice.len != .undef_usize) break :slice slice,
+-                            else => unreachable,
+-                        }
+-                        if (!opts.report_err) return error.NotCoercible;
+-                        return sema.failWithOwnedErrorMsg(block, msg: {
+-                            const msg = try sema.errMsg(inst_src, "slice with undefined length cannot cast into array pointer type '{f}'", .{
+-                                dest_ty.fmt(zcu),
++                        const slice: InternPool.Key.Slice = slice: {
++                            switch (ip.indexToKey(inst_val.toIntern())) {
++                                .undef => {},
++                                .slice => |slice| if (slice.len != .undef_usize) break :slice slice,
++                                else => unreachable,
++                            }
++                            if (!opts.report_err) return error.NotCoercible;
++                            return sema.failWithOwnedErrorMsg(block, msg: {
++                                const msg = try sema.errMsg(inst_src, "slice with undefined length cannot cast into array pointer type '{f}'", .{
++                                    dest_ty.fmt(zcu),
++                                });
++                                errdefer msg.destroy(gpa);
++                                try sema.errNote(inst_src, msg, "length of slice must be defined and match length of array type", .{});
++                                break :msg msg;
+                             });
+-                            errdefer msg.destroy(gpa);
+-                            try sema.errNote(inst_src, msg, "length of slice must be defined and match length of array type", .{});
+-                            break :msg msg;
+-                        });
+-                    };
+-                    const slice_len = Value.fromInterned(slice.len).toUnsignedInt(zcu);
+-                    if (array_ty.arrayLen(zcu) != slice_len) {
+-                        if (!opts.report_err) return error.NotCoercible;
+-                        return sema.failWithOwnedErrorMsg(block, msg: {
+-                            const msg = try sema.errMsg(inst_src, "slice of length {d} cannot cast into array pointer type '{f}'", .{
+-                                slice_len, dest_ty.fmt(zcu),
++                        };
++                        const slice_len = Value.fromInterned(slice.len).toUnsignedInt(zcu);
++                        if (array_ty.arrayLen(zcu) != slice_len) {
++                            if (!opts.report_err) return error.NotCoercible;
++                            return sema.failWithOwnedErrorMsg(block, msg: {
++                                const msg = try sema.errMsg(inst_src, "slice of length {d} cannot cast into array pointer type '{f}'", .{
++                                    slice_len, dest_ty.fmt(zcu),
++                                });
++                                errdefer msg.destroy(gpa);
++                                try sema.errNote(inst_src, msg, "length of slice must match length of array type", .{});
++                                break :msg msg;
+                             });
+-                            errdefer msg.destroy(gpa);
+-                            try sema.errNote(inst_src, msg, "length of slice must match length of array type", .{});
+-                            break :msg msg;
+-                        });
+-                    }
++                        }
+ 
+-                    const inst_elem_ty = inst_ty.childType(zcu);
+-                    const dest_elem_ty = array_ty.childType(zcu);
+-                    const dest_is_mut = !dest_info.flags.is_const;
+-                    switch (try sema.coerceInMemoryAllowed(block, dest_elem_ty, inst_elem_ty, dest_is_mut, target, dest_ty_src, inst_src, null)) {
+-                        .ok => {},
+-                        else => |elem_res| {
+-                            in_memory_result = .{ .ptr_child = .{
+-                                .child = try elem_res.dupe(sema.arena),
+-                                .actual = inst_elem_ty,
+-                                .wanted = dest_elem_ty,
+-                            } };
+-                            break :slice_to_array_ptr;
+-                        },
+-                    }
++                        const inst_elem_ty = inst_ty.childType(zcu);
++                        const dest_elem_ty = array_ty.childType(zcu);
++                        const dest_is_mut = !dest_info.flags.is_const;
++                        switch (try sema.coerceInMemoryAllowed(block, dest_elem_ty, inst_elem_ty, dest_is_mut, target, dest_ty_src, inst_src, null)) {
++                            .ok => {},
++                            else => |elem_res| {
++                                in_memory_result = .{ .ptr_child = .{
++                                    .child = try elem_res.dupe(sema.arena),
++                                    .actual = inst_elem_ty,
++                                    .wanted = dest_elem_ty,
++                                } };
++                                break :slice_to_array_ptr;
++                            },
++                        }
+ 
+-                    if (array_ty.sentinel(zcu)) |array_sentinel| {
+-                        if (inst_ty.sentinel(zcu)) |slice_sentinel| {
+-                            if (array_sentinel.toIntern() !=
+-                                (try pt.getCoerced(slice_sentinel, dest_elem_ty)).toIntern())
+-                            {
++                        if (array_ty.sentinel(zcu)) |array_sentinel| {
++                            if (inst_ty.sentinel(zcu)) |slice_sentinel| {
++                                if (array_sentinel.toIntern() !=
++                                    (try pt.getCoerced(slice_sentinel, dest_elem_ty)).toIntern())
++                                {
++                                    in_memory_result = .{ .ptr_sentinel = .{
++                                        .actual = slice_sentinel,
++                                        .wanted = array_sentinel,
++                                        .ty = dest_elem_ty,
++                                    } };
++                                    break :slice_to_array_ptr;
++                                }
++                            } else {
+                                 in_memory_result = .{ .ptr_sentinel = .{
+-                                    .actual = slice_sentinel,
++                                    .actual = .@"unreachable",
+                                     .wanted = array_sentinel,
+                                     .ty = dest_elem_ty,
+                                 } };
+                                 break :slice_to_array_ptr;
+                             }
+-                        } else {
+-                            in_memory_result = .{ .ptr_sentinel = .{
+-                                .actual = .@"unreachable",
+-                                .wanted = array_sentinel,
+-                                .ty = dest_elem_ty,
+-                            } };
+-                            break :slice_to_array_ptr;
+                         }
+-                    }
+ 
+-                    const array_ptr = try pt.sliceToArrayPtr(slice);
+-                    return sema.coerceCompatiblePtrs(block, dest_ty, .fromValue(array_ptr), inst_src);
++                        const array_ptr = try pt.sliceToArrayPtr(slice);
++                        return sema.coerceCompatiblePtrs(block, dest_ty, .fromValue(array_ptr), inst_src);
++                    }
++                    break :one_blk;
+                 },
+                 .slice => to_slice: {
+                     if (inst_ty.zigTypeTag(zcu) == .array) {
+@@ -28567,12 +29345,15 @@ fn coerceExtra(
+             },
+             else => {},
+         },
+-        .@"enum" => switch (inst_ty.zigTypeTag(zcu)) {
++        .@"enum" => enum_blk: switch (inst_ty.zigTypeTag(zcu)) {
+             .enum_literal => {
+                 // enum literal to enum
+                 const val = sema.resolveValue(inst).?;
+                 const string = zcu.intern_pool.indexToKey(val.toIntern()).enum_literal;
+                 const field_index = dest_ty.enumFieldIndex(string, zcu) orelse {
++                    if ((try sema.hasPublicFnDecl(block, inst_src, dest_ty, "__zhigh_can_coerce")) != null) {
++                        break :enum_blk;
++                    }
+                     if (!opts.report_err) return error.NotCoercible;
+                     return sema.fail(block, inst_src, "no field named '{f}' in enum '{f}'", .{
+                         string.fmt(&zcu.intern_pool), dest_ty.fmt(zcu),
+@@ -28612,8 +29393,18 @@ fn coerceExtra(
+                 else => |e| return e,
+             },
+         },
+-        .@"union" => switch (inst_ty.zigTypeTag(zcu)) {
+-            .@"enum", .enum_literal => return sema.coerceEnumToUnion(block, dest_ty, dest_ty_src, inst, inst_src),
++        .@"union" => union_blk: switch (inst_ty.zigTypeTag(zcu)) {
++            .@"enum", .enum_literal => {
++                if (inst_ty.zigTypeTag(zcu) == .enum_literal) {
++                    if ((try sema.hasPublicFnDecl(block, inst_src, dest_ty, "__zhigh_can_coerce")) != null) {
++                        if (dest_ty.unionTagType(zcu)) |tag_ty| {
++                            const str_ip = ip.indexToKey(sema.resolveValue(inst).?.toIntern()).enum_literal;
++                            if (tag_ty.enumFieldIndex(str_ip, zcu) == null) break :union_blk;
++                        } else break :union_blk;
++                    }
++                }
++                return sema.coerceEnumToUnion(block, dest_ty, dest_ty_src, inst, inst_src);
++            },
+             else => {},
+         },
+         .array => switch (inst_ty.zigTypeTag(zcu)) {
+@@ -28669,6 +29460,10 @@ fn coerceExtra(
+         else => {},
+     }
+ 
++    if (try sema.maybeCoerceViaProtocol(block, dest_ty, inst, inst_ty, maybe_inst_val, inst_src, opts)) |coerced| {
++        return coerced;
++    }
++
+     const dest_is_npv = switch (dest_ty.classify(zcu)) {
+         .no_possible_value => true,
+         .one_possible_value => if (inst == .undef) {
+@@ -28723,6 +29518,14 @@ fn coerceExtra(
+             try sema.errNote(inst_src, msg, "consider using '.?', 'orelse', or 'if'", .{});
+         }
+ 
++        if (dest_ty.isSinglePointer(zcu) and
++            dest_ty.childType(zcu).zigTypeTag(zcu) == .@"fn" and
++            (try sema.isCallableStructType(block, inst_ty)) and
++            inst_ty.structFieldCount(zcu) > 0)
++        {
++            try sema.errNote(inst_src, msg, "capturing closure has runtime state and cannot coerce to raw function pointer; use 'zhigh.Fn(...)' instead", .{});
++        }
++
+         try in_memory_result.report(sema, inst_src, msg);
+ 
+         // Add notes about function return type
+@@ -32772,6 +33575,12 @@ fn resolvePeerTypesInner(
+ 
+     const target = zcu.getTarget();
+ 
++    if (s != .optional and s != .error_union and s != .nullable and s != .error_set) {
++        if (try sema.maybeResolveProtocolPeers(block, src, peer_tys, peer_vals)) |resolved_ty| {
++            return .{ .success = resolved_ty };
++        }
++    }
++
+     switch (s) {
+         .unknown => unreachable,
+ 
+@@ -33847,6 +34656,47 @@ fn resolvePeerTypesInner(
+     }
+ }
+ 
++fn maybeResolveProtocolPeers(
++    sema: *Sema,
++    block: *Block,
++    src: LazySrcLoc,
++    peer_tys: []const ?Type,
++    peer_vals: []const ?Value,
++) CompileError!?Type {
++    const zcu = sema.pt.zcu;
++    var winner: ?Type = null;
++
++    outer: for (peer_tys, 0..) |opt_cand, cand_idx| {
++        const cand_ty = opt_cand orelse continue;
++        if (!isProtocolContainerType(zcu, cand_ty)) continue;
++
++        // Avoid re-evaluating identical candidate types.
++        for (peer_tys[0..cand_idx]) |opt_prev| {
++            const prev_ty = opt_prev orelse continue;
++            if (prev_ty.eql(cand_ty)) continue :outer;
++        }
++
++        if ((try sema.hasPublicFnDecl(block, src, cand_ty, "__zhigh_can_coerce")) == null) continue;
++
++        for (peer_tys, peer_vals) |opt_ty, opt_val| {
++            const ty = opt_ty orelse continue;
++            if (ty.eql(cand_ty)) continue;
++            const is_ct = if (opt_val) |v|
++                if (v.isUndef(zcu)) false else try sema.isComptimeImmutableValue(block, src, ty, v)
++            else
++                false;
++            if (!(try sema.canCoerceViaProtocol(block, src, cand_ty, ty, is_ct))) {
++                continue :outer;
++            }
++        }
++
++        if (winner != null) return null; // Ambiguous two-way coercion -> let PTR report conflict
++        winner = cand_ty;
++    }
++
++    return winner;
++}
++
+ fn maybeMergeErrorSets(sema: *Sema, block: *Block, src: LazySrcLoc, e0: Type, e1: Type) !Type {
+     // e0 -> e1
+     if (.ok == try sema.coerceInMemoryAllowedErrorSets(block, e1, e0, src, src)) {
+@@ -35079,6 +35929,12 @@ pub fn analyzeMemoizedState(sema: *Sema, stage: InternPool.MemoizedStateStage) C
+                     const coerced = try sema.coerce(&block, func_ty, uncoerced_val, decl_src);
+                     break :val try sema.resolveConstDefinedValue(&block, decl_src, coerced, .{ .simple = .std_lang_decl });
+                 },
++                .any_func => val: {
++                    if (sema.typeOf(uncoerced_val).zigTypeTag(zcu) != .@"fn") {
++                        return sema.fail(&block, decl_src, "expected function for '{s}.{s}'", .{ parent_name, name });
++                    }
++                    break :val try sema.resolveConstDefinedValue(&block, decl_src, uncoerced_val, .{ .simple = .std_lang_decl });
++                },
+                 .string => val: {
+                     const coerced = try sema.coerce(&block, .slice_const_u8, uncoerced_val, decl_src);
+                     break :val try sema.resolveConstDefinedValue(&block, decl_src, coerced, .{ .simple = .std_lang_decl });
+@@ -35099,6 +35955,7 @@ pub fn analyzeMemoizedState(sema: *Sema, stage: InternPool.MemoizedStateStage) C
+ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Type {
+     const pt = sema.pt;
+     return switch (decl) {
++        .statelessCallableToFnPtr, .valueEql => unreachable,
+         // `noinline fn () void`
+         .returnError => try pt.funcType(.{
+             .param_types = &.{},
+diff --git a/src/Zcu.zig b/src/Zcu.zig
+index 0f2c93bb92..986ec83015 100644
+--- a/src/Zcu.zig
++++ b/src/Zcu.zig
+@@ -451,6 +451,8 @@ pub const StdLangDecl = enum {
+     AddressSpace,
+     CallingConvention,
+     returnError,
++    statelessCallableToFnPtr,
++    valueEql,
+     StackTrace,
+     SourceLocation,
+     CallModifier,
+@@ -529,9 +531,10 @@ pub const StdLangDecl = enum {
+     @"assembly.Clobbers",
+ 
+     /// Determines what kind of validation will be done to the decl's value.
+-    pub fn kind(decl: StdLangDecl) enum { type, func, string } {
++    pub fn kind(decl: StdLangDecl) enum { type, func, any_func, string } {
+         return switch (decl) {
+             .returnError => .func,
++            .statelessCallableToFnPtr, .valueEql => .any_func,
+ 
+             .StackTrace,
+             .CallingConvention,
+diff --git a/src/print_zir.zig b/src/print_zir.zig
+index cc72fa6298..0b84d088ac 100644
+--- a/src/print_zir.zig
++++ b/src/print_zir.zig
+@@ -540,6 +540,7 @@ const Writer = struct {
+             .typeof_peer => try self.writeTypeofPeer(stream, extended),
+             .min_multi => try self.writeNodeMultiOp(stream, extended),
+             .max_multi => try self.writeNodeMultiOp(stream, extended),
++            .for_step => try self.writeNodeMultiOp(stream, extended),
+ 
+             .select => try self.writeSelect(stream, extended),
+ 
+@@ -566,6 +567,8 @@ const Writer = struct {
+             .work_group_size,
+             .work_group_id,
+             .branch_hint,
++            .promote_captured_var,
++            .for_prepare,
+             .float_op_result_ty,
+             .reify_tuple,
+             .reify_pointer_sentinel_ty,
